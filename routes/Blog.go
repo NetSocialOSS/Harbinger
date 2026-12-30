@@ -3,22 +3,16 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v4/pgxpool"
-)
-
-var (
-	blog        types.BlogPost
-	user        types.User
-	postEntries []types.PostEntry
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func GetPosts(w http.ResponseWriter, r *http.Request) {
@@ -29,7 +23,7 @@ func GetPosts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Query to get all blog posts
-	rows, err := db.Query(context.Background(), "SELECT id, slug, title, date, authorId, overview, content FROM blogpost")
+	rows, err := db.Query(context.Background(), "SELECT id, slug, title, date, authorId, coalesce(overview, ''), content FROM blogpost")
 	if err != nil {
 		logAndReturnError(w, "Failed to fetch blog posts", err)
 		return
@@ -39,6 +33,8 @@ func GetPosts(w http.ResponseWriter, r *http.Request) {
 	var responsePosts []map[string]interface{}
 
 	for rows.Next() {
+		var blog types.BlogPost
+		var user types.User
 		var authorId string
 		var content []string
 		err := rows.Scan(&blog.ID, &blog.Slug, &blog.Title, &blog.Date, &authorId, &blog.Overview, &content)
@@ -48,13 +44,14 @@ func GetPosts(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Convert []string (content) to []PostEntry
+		postEntries := []types.PostEntry{}
 		for _, body := range content {
 			postEntries = append(postEntries, types.PostEntry{Body: body})
 		}
 		blog.Content = postEntries
 
 		// Fetch author details
-		err = db.QueryRow(context.Background(), `SELECT username, displayName, profilePicture FROM users WHERE id = $1`, authorId).Scan(&user.Username, &user.DisplayName, &user.ProfilePicture)
+		err = db.QueryRow(context.Background(), `SELECT username, displayName, coalesce(profilePicture, '') FROM users WHERE id = $1`, authorId).Scan(&user.Username, &user.DisplayName, &user.ProfilePicture)
 
 		if err != nil {
 			continue
@@ -83,7 +80,8 @@ func GetPosts(w http.ResponseWriter, r *http.Request) {
 }
 
 // logAndReturnError logs an error message and writes an error response
-func logAndReturnError(w http.ResponseWriter, msg string, _ error) {
+func logAndReturnError(w http.ResponseWriter, msg string, err error) {
+	log.Printf("[Harbinger] %s: %v", msg, err)
 	http.Error(w, msg, http.StatusInternalServerError)
 }
 
@@ -97,18 +95,13 @@ func AddBlogPost(w http.ResponseWriter, r *http.Request) {
 	Title := r.URL.Query().Get("title")
 	Overview := r.URL.Query().Get("overview")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	UserID, err := middlewares.DecryptAES(encrypteduserId)
+	UserID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 	// Parse the content string into a slice of PostEntry
+	var postEntries []types.PostEntry
 	contentStr := r.URL.Query().Get("content")
 	if err := json.Unmarshal([]byte(contentStr), &postEntries); err != nil {
 		http.Error(w, "Invalid content format", http.StatusBadRequest)
@@ -116,6 +109,7 @@ func AddBlogPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Query the users table to check authorization
+	var user types.User
 	err = db.QueryRow(context.Background(), "select id, isdeveloper, isowner from users where id = $1", UserID).Scan(&user.ID, &user.IsDeveloper, &user.IsOwner)
 	if err != nil || !(user.IsDeveloper || user.IsOwner) {
 		http.Error(w, "User not authorized to add posts", http.StatusForbidden)
@@ -133,7 +127,7 @@ func AddBlogPost(w http.ResponseWriter, r *http.Request) {
 	_, err = db.Exec(context.Background(), `
 		insert into blogpost (slug, title, date, authorid, overview, content) 
 		values ($1, $2, $3, $4, $5, $6)`,
-		blogSlug, Title, time.Now(), UserID, Overview, contentBodies,
+		blogSlug, Title, time.Now().UTC().Format(time.RFC3339), UserID, Overview, contentBodies,
 	)
 	if err != nil {
 		http.Error(w, "Failed to insert blog post", http.StatusInternalServerError)
@@ -153,5 +147,5 @@ func generateSlug(title string) string {
 
 func Blogs(r chi.Router) {
 	r.Get("/blog/posts/@all", GetPosts)
-	r.Post("/blog/new", AddBlogPost)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/blog/new", AddBlogPost)
 }

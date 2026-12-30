@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"netsocial/database"
-	"netsocial/middlewares"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // DeletePost handles the deletion of a post
@@ -22,15 +21,9 @@ func DeletePost(w http.ResponseWriter, r *http.Request) {
 
 	postID := r.Header.Get("X-postid")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	authorID, err := middlewares.DecryptAES(encrypteduserId)
+	authorID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 

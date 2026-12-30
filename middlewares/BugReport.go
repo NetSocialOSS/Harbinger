@@ -1,10 +1,11 @@
 package middlewares
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
+	"netsocial/config"
 	"strings"
 	"time"
 
@@ -17,7 +18,6 @@ const (
 )
 
 var (
-	sensitiveKeys = []string{"reporterID", "UserID", "session_id", "userId", "user_id", "modid"}
 	// Add status codes to ignore
 	ignoredStatusCodes = map[int]struct{}{
 		http.StatusNotFound:                   {}, // 404
@@ -76,13 +76,12 @@ func DiscordErrorReport(next http.Handler) http.Handler {
 
 // sendErrorReportToDiscord sends an error report to the Discord webhook
 func sendErrorReportToDiscord(statusCode int, r *http.Request) error {
-	webhookURL := configuration.BugReportWebhook
+	webhookURL := config.Get().BugReportWebhook
 	if webhookURL == "" {
-		return fmt.Errorf("webhook URL not set in configuration")
+		return nil // reporting is optional
 	}
 
 	currentTime := time.Now().Format(time.RFC3339)
-	redactedURL := redactSensitiveParameters(r.URL)
 	statusText := http.StatusText(statusCode)
 	description := fmt.Sprintf("A request resulted in an error with status code %d.", statusCode)
 
@@ -91,34 +90,25 @@ func sendErrorReportToDiscord(statusCode int, r *http.Request) error {
 		Description: ptr(description),
 		Fields: &[]discordwebhook.Field{
 			{Name: ptr("Status Code"), Value: ptr(statusText)},
-			{Name: ptr("Request URL"), Value: ptr(redactedURL)},
+			// The query string is left out: it carries post, message and profile content.
+			{Name: ptr("Request"), Value: ptr(r.Method + " " + r.URL.Path)},
 			{Name: ptr("Time"), Value: ptr(currentTime)},
-			{Name: ptr("Environment"), Value: ptr(configuration.Environment)},
+			{Name: ptr("Environment"), Value: ptr(config.Get().Environment)},
 		},
 		Color: ptr(colorRed),
 	}
 
 	message := discordwebhook.Message{
-		Embeds: &[]discordwebhook.Embed{embed},
+		Embeds:          &[]discordwebhook.Embed{embed},
+		AllowedMentions: &discordwebhook.AllowedMentions{Parse: &[]string{}},
 	}
 
 	if err := discordwebhook.SendMessage(webhookURL, message); err != nil {
-		return fmt.Errorf("error sending message to Discord webhook: %w", err)
+		// Not wrapped: the error text can contain the webhook URL, which is a secret.
+		return errors.New("Discord webhook request failed")
 	}
 
 	return nil
-}
-
-// redactSensitiveParameters removes sensitive data from the URL
-func redactSensitiveParameters(u *url.URL) string {
-	query := u.Query()
-	for _, key := range sensitiveKeys {
-		if query.Has(key) {
-			query.Set(key, "redacted")
-		}
-	}
-	u.RawQuery = query.Encode()
-	return u.String()
 }
 
 // ptr is a helper function to get a string pointer

@@ -7,7 +7,7 @@ import (
 	"netsocial/database"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // getCount retrieves the count of records from the specified table

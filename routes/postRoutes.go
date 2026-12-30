@@ -1,37 +1,18 @@
 package routes
 
 import (
-	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"golang.org/x/time/rate"
 )
 
-func RateLimit(limit int, burst time.Duration) func(http.Handler) http.Handler {
-	// Create a rate limiter
-	limiter := rate.NewLimiter(rate.Every(burst/time.Duration(limit)), limit)
-
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if limiter.Allow() {
-				next.ServeHTTP(w, r)
-			} else {
-				// Rate limit exceeded, return a custom message
-				w.WriteHeader(http.StatusTooManyRequests) // Set status code to 429
-				w.Header().Set("Content-Type", "text/plain")
-				w.Write([]byte("Woah! Slow down bucko! You're being rate limited!"))
-			}
-		})
-	}
-}
-
 func PostRoutes(r chi.Router) {
-	r.With(RateLimit(5, 5*time.Minute)).Post("/comment/add", AddComment)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/post/action", PostActions)
-	r.With(RateLimit(5, 5*time.Minute)).Delete("/post/delete", DeletePost)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/post/add", AddPost)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/comment/add", AddComment)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/post/action", PostActions)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Delete("/post/delete", DeletePost)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/post/add", AddPost)
 
+	r.With(RateLimit(60, time.Minute)).Get("/link/extract", ExtractLinkPreview)
 	r.Get("/posts/@all", GetAllPosts)
 	r.Get("/posts/{id}", GetPostById)
 }

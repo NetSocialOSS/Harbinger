@@ -3,10 +3,11 @@ package middlewares
 import (
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/smtp"
-	"netsocial/types"
+	"netsocial/config"
 	"strconv"
-	"sync"
+	"strings"
 )
 
 type EmailData struct {
@@ -17,40 +18,19 @@ type EmailData struct {
 	Html    string
 }
 
-var (
-	globalConfig types.Config
-	configOnce   sync.Once
-)
-
-func SetConfig(config types.Config) error {
-	var err error
-	configOnce.Do(func() {
-		if e := validateConfig(config); e != nil {
-			globalConfig = types.Config{}
-			err = e
-			return
-		}
-		globalConfig = config
-	})
-	return err
-}
-
-func validateConfig(config types.Config) error {
-	// Accept either username/password or access token for ms360
-	if config.SMTP.Host == "" || config.SMTP.Port == 0 {
-		return errors.New("invalid SMTP configuration")
-	}
-	if config.SMTP.AccessToken == "" && (config.SMTP.Username == "" || config.SMTP.Password == "") {
-		return errors.New("SMTP configuration must have either access token or username/password")
-	}
-	return nil
-}
-
 // SendEmail sends an email using the global SMTP configuration and email data
 func SendEmail(emailData EmailData) error {
-	// Ensure the global configuration is set
+	globalConfig := config.Get()
 	if globalConfig.SMTP.Host == "" || globalConfig.SMTP.Port == 0 {
 		return errors.New("SMTP configuration not set")
+	}
+	// A line break in a header value would let a caller add headers or recipients.
+	if strings.ContainsAny(emailData.From+emailData.To+emailData.Subject, "\r\n") {
+		return errors.New("invalid email header")
+	}
+	envelopeFrom, err := mail.ParseAddress(emailData.From)
+	if err != nil {
+		return err
 	}
 
 	var smtpAuth smtp.Auth
@@ -63,7 +43,7 @@ func SendEmail(emailData EmailData) error {
 	msg := constructEmailMessage(emailData)
 	smtpServerAddress := globalConfig.SMTP.Host + ":" + strconv.Itoa(globalConfig.SMTP.Port)
 
-	return smtp.SendMail(smtpServerAddress, smtpAuth, emailData.From, []string{emailData.To}, []byte(msg))
+	return smtp.SendMail(smtpServerAddress, smtpAuth, envelopeFrom.Address, []string{emailData.To}, []byte(msg))
 }
 
 // OAuth2Auth returns an smtp.Auth implementation for XOAUTH2 (ms360)
@@ -79,6 +59,9 @@ type oauth2Auth struct {
 func (a *oauth2Auth) Start(server *smtp.ServerInfo) (string, []byte, error) {
 	// XOAUTH2 format: base64("user=<user>\x01auth=Bearer <token>\x01\x01")
 	authString := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", a.username, a.accessToken)
+	if !server.TLS {
+		return "", nil, errors.New("refusing to send credentials over an unencrypted connection")
+	}
 	return "XOAUTH2", []byte(authString), nil
 }
 
@@ -96,11 +79,13 @@ func constructEmailMessage(emailData EmailData) string {
 
 	body := "--" + boundary + "\n" +
 		"Content-Type: text/plain; charset=UTF-8\n\n" +
-		emailData.Text + "\n\n" +
-		"--" + boundary + "\n" +
-		"Content-Type: text/html; charset=UTF-8\n\n" +
-		emailData.Html + "\n\n" +
-		"--" + boundary + "--"
+		emailData.Text + "\n\n"
+	if emailData.Html != "" {
+		body += "--" + boundary + "\n" +
+			"Content-Type: text/html; charset=UTF-8\n\n" +
+			emailData.Html + "\n\n"
+	}
+	body += "--" + boundary + "--"
 
 	return header + body
 }

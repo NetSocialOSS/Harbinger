@@ -7,11 +7,10 @@ import (
 	"time"
 
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // GetAllPartner retrieves all partners from the DB
@@ -22,9 +21,9 @@ func GetAllPartner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := db.Query(context.Background(), "SELECT id, banner, logo, title, text, link FROM partner")
+	rows, err := db.Query(context.Background(), "SELECT id, coalesce(banner, ''), logo, title, text, link FROM partner")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	defer rows.Close()
@@ -34,7 +33,7 @@ func GetAllPartner(w http.ResponseWriter, r *http.Request) {
 		var partner types.Partner
 		err := rows.Scan(&partner.ID, &partner.Banner, &partner.Logo, &partner.Title, &partner.Text, &partner.Link)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 		partners = append(partners, partner)
@@ -42,7 +41,7 @@ func GetAllPartner(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(partners); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 }
@@ -59,15 +58,9 @@ func AddNewPartner(w http.ResponseWriter, r *http.Request) {
 	link := r.URL.Query().Get("link")
 	logo := r.URL.Query().Get("logo")
 	banner := r.URL.Query().Get("banner")
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	decryptedUserID, err := middlewares.DecryptAES(encrypteduserId)
+	decryptedUserID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -80,6 +73,11 @@ func AddNewPartner(w http.ResponseWriter, r *http.Request) {
 
 	if !(isDeveloper || isOwner) {
 		http.Error(w, `{"error":"User not authorized to add partners"}`, http.StatusForbidden)
+		return
+	}
+
+	if !isWebURL(link) || !isWebURL(logo) || (banner != "" && !isWebURL(banner)) {
+		http.Error(w, `{"error":"Link, logo and banner must be http(s) URLs"}`, http.StatusBadRequest)
 		return
 	}
 
@@ -116,5 +114,5 @@ func AddNewPartner(w http.ResponseWriter, r *http.Request) {
 
 func Partner(r chi.Router) {
 	r.With(RateLimit(5, 5*time.Minute)).Get("/partners/@all", GetAllPartner)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/partner/new", AddNewPartner)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/partner/new", AddNewPartner)
 }

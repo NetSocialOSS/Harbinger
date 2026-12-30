@@ -12,8 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgtype"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -32,10 +31,16 @@ func Connect(postgresURL, redisURL, seedDir, backupDir string) (*Database, error
 		log.Printf("[Harbinger] unable to parse PostgreSQL URL: %v", err)
 		return nil, fmt.Errorf("unable to parse PostgreSQL URL: %v", err)
 	}
-	pgPool, err := pgxpool.ConnectConfig(context.Background(), pgConfig)
+	pgPool, err := pgxpool.NewWithConfig(context.Background(), pgConfig)
 	if err != nil {
 		log.Printf("[Harbinger] unable to connect to PostgreSQL: %v", err)
 		return nil, fmt.Errorf("unable to connect to PostgreSQL: %v", err)
+	}
+
+	// The pool connects lazily, so check that the server is reachable now.
+	if err := pgPool.Ping(context.Background()); err != nil {
+		pgPool.Close()
+		return nil, fmt.Errorf("unable to connect to PostgreSQL: %w", err)
 	}
 
 	log.Println("[Harbinger] connected to PostgreSQL")
@@ -76,6 +81,12 @@ func Connect(postgresURL, redisURL, seedDir, backupDir string) (*Database, error
 		log.Println("[Harbinger] Seedey sequence completed.")
 	}
 
+	if err := migrate(pgPool); err != nil {
+		pgPool.Close()
+		redisClient.Close()
+		return nil, fmt.Errorf("unable to migrate the database: %w", err)
+	}
+
 	return &Database{
 		Postgres: pgPool,
 		Redis:    redisClient,
@@ -107,14 +118,27 @@ func Middleware(db *Database) func(next http.Handler) http.Handler {
 	}
 }
 
+// migrate applies schema changes that Seedey cannot make. Every statement is
+// safe to repeat.
+func migrate(db *pgxpool.Pool) error {
+	_, err := db.Exec(context.Background(), `
+		alter table users add column if not exists temp_password text;
+		-- CHECKs against the current time are re-evaluated on every later update,
+		-- so rows became impossible to update once the time had passed.
+		alter table users drop constraint if exists users_temp_password_expiry_check;
+		alter table post drop constraint if exists post_scheduledfor_check;
+	`)
+	return err
+}
+
 func tableExists(db *pgxpool.Pool, tableName string) (bool, error) {
-	query := `SELECT to_regclass($1)`
-	var result pgtype.Text
+	query := `SELECT to_regclass($1) IS NOT NULL`
+	var result bool
 	err := db.QueryRow(context.Background(), query, tableName).Scan(&result)
 	if err != nil {
 		return false, err
 	}
-	return result.String != "", nil
+	return result, nil
 }
 
 func typeExists(db *pgxpool.Pool, typeName string) (bool, error) {
@@ -183,7 +207,7 @@ func Seedey(db *pgxpool.Pool, seedDir string) error {
 						log.Printf("[Seedey] Warning: Schema update failed for %s: %v", objectName, err)
 					}
 				} else {
-					log.Printf("[Seedey] %s '%s' exists. Skipping schema updates.", strings.Title(objectType), objectName)
+					log.Printf("[Seedey] %s '%s' exists. Skipping schema updates.", objectType, objectName)
 				}
 			}
 			break
@@ -237,7 +261,7 @@ func Seedey(db *pgxpool.Pool, seedDir string) error {
 				if err != nil {
 					return fmt.Errorf("[Seedey] Error executing seed script for users: %v", err)
 				}
-			} else {
+			} else if objectType == "table" {
 				log.Printf("[Seedey] Table exists: %s. Checking for schema updates...", objectName)
 				if err := updateExistingTableStructure(db, objectName, string(sqlContent)); err != nil {
 					log.Printf("[Seedey] Warning: Schema update failed for %s: %v", objectName, err)
@@ -260,7 +284,7 @@ func Seedey(db *pgxpool.Pool, seedDir string) error {
 }
 
 func backupDatabase(postgresURL, backupDir string) error {
-	if err := os.MkdirAll(backupDir, 0755); err != nil {
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return fmt.Errorf("failed to create backup directory %s: %v", backupDir, err)
 	}
 
@@ -283,7 +307,7 @@ func backupDatabase(postgresURL, backupDir string) error {
 
 	dbName := strings.TrimPrefix(parsedURL.Path, "/")
 	if dbName == "" {
-		return fmt.Errorf("database name not found in postgres URL path: %s", postgresURL)
+		return fmt.Errorf("database name not found in postgres URL path")
 	}
 
 	cmd := exec.Command("pg_dump", "-F", "p", "-f", backupFilePath, dbName)
@@ -364,7 +388,7 @@ func updateExistingTableStructure(db *pgxpool.Pool, tableName, sqlContent string
 		}
 
 		colName := strings.Trim(parts[0], `"`)
-		targetType := strings.ToLower(strings.TrimSuffix(parts[1], ","))
+		targetType := columnType(line, parts[1])
 		nullable := !strings.Contains(upLine, "NOT NULL")
 
 		// Parse DEFAULT and CHECK constraints
@@ -403,7 +427,8 @@ func updateExistingTableStructure(db *pgxpool.Pool, tableName, sqlContent string
 		}
 
 		// Modify the type conversion block to handle jsonb
-		if existing.dataType != targetType {
+		// Arrays and enums are reported without their element or type name, so they cannot be compared.
+		if existing.dataType != targetType && existing.dataType != "ARRAY" && existing.dataType != "USER-DEFINED" {
 			if targetType == "uuid" || targetType == "jsonb" {
 				conversionSQL := fmt.Sprintf(`
 									DO $$
@@ -471,6 +496,25 @@ func updateExistingTableStructure(db *pgxpool.Pool, tableName, sqlContent string
 	}
 
 	return nil
+}
+
+// columnType returns a seed column's type as information_schema names it.
+// Comparing the raw text made every start rewrite columns, and turned
+// "timestamp with time zone" columns into plain timestamps.
+func columnType(line, declared string) string {
+	t := strings.ToLower(strings.TrimSuffix(declared, ","))
+	switch t {
+	case "int":
+		return "integer"
+	case "timestamptz":
+		return "timestamp with time zone"
+	case "timestamp":
+		if strings.Contains(strings.ToLower(line), "with time zone") {
+			return "timestamp with time zone"
+		}
+		return "timestamp without time zone"
+	}
+	return t
 }
 
 func constraintExists(db *pgxpool.Pool, tableName, constraintName string) (bool, error) {

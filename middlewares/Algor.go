@@ -5,12 +5,13 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"netsocial/config"
 	"netsocial/types"
 )
 
 // FetchRunningModel fetches the currently running model from Ollama
 func FetchRunningModel() (string, error) {
-	resp, err := http.Get(configuration.Algor.OllamaURL + "/api/ps")
+	resp, err := http.Get(config.Get().Algor.OllamaURL + "/api/ps")
 	if err != nil {
 		return "", errors.New("[Algor] Failed to fetch running models: " + err.Error())
 	}
@@ -34,7 +35,7 @@ func FetchRunningModel() (string, error) {
 
 // FetchOllamaVersion fetches the version of Ollama
 func FetchOllamaVersion() (string, error) {
-	resp, err := http.Get(configuration.Algor.OllamaURL + "/api/version")
+	resp, err := http.Get(config.Get().Algor.OllamaURL + "/api/version")
 	if err != nil {
 		return "", errors.New("[Algor] Failed to fetch Ollama version: " + err.Error())
 	}

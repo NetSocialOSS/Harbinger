@@ -3,16 +3,17 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func ManageBadge(w http.ResponseWriter, r *http.Request) {
@@ -28,16 +29,9 @@ func ManageBadge(w http.ResponseWriter, r *http.Request) {
 	badge := r.Header.Get("X-badge")
 	entity := r.Header.Get("X-entity")
 
-	// Decrypt modID
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	modID, err := middlewares.DecryptAES(encrypteduserId)
+	modID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -51,6 +45,17 @@ func ManageBadge(w http.ResponseWriter, r *http.Request) {
 
 	if !modUser.IsOwner && !modUser.IsModerator && !modUser.IsDeveloper {
 		http.Error(w, `{"error": "Permission denied. Only owners, moderators, or developers can manage badges."}`, http.StatusForbidden)
+		return
+	}
+
+	if action != "add" && action != "remove" {
+		http.Error(w, `{"error": "Invalid action"}`, http.StatusBadRequest)
+		return
+	}
+
+	// These badges carry permissions, so only owners may hand them out.
+	if entity == "user" && !modUser.IsOwner && (badge == "owner" || badge == "moderator" || badge == "dev") {
+		http.Error(w, `{"error": "Permission denied. Only owners can change staff badges."}`, http.StatusForbidden)
 		return
 	}
 
@@ -153,15 +158,15 @@ func handleBadgeUpdateForCoterie(badge string, action string) string {
 	switch badge {
 	case "organisation":
 		if action == "add" {
-			return `"isOrganisation" = true`
+			return "isorganisation = true"
 		} else if action == "remove" {
-			return `"isOrganisation" = false`
+			return "isorganisation = false"
 		}
 	case "verified":
 		if action == "add" {
-			return `"isVerified" = true`
+			return "isverified = true"
 		} else if action == "remove" {
-			return `"isVerified" = false`
+			return "isverified = false"
 		}
 	}
 	return ""
@@ -175,16 +180,9 @@ func DeletePostAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	postID := r.Header.Get("X-postId")
-	// Decrypt modID
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	modID, err := middlewares.DecryptAES(encrypteduserId)
+	modID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -228,16 +226,9 @@ func DeleteCoterieAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	coterieName := r.Header.Get("X-name")
-	// Decrypt modID
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	modID, err := middlewares.DecryptAES(encrypteduserId)
+	modID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -259,6 +250,12 @@ func DeleteCoterieAdmin(w http.ResponseWriter, r *http.Request) {
 	// Check if the user has permission
 	if !isOwner && !isModerator {
 		http.Error(w, `{"error": "Permission denied. Only owners and moderators can delete coteries."}`, http.StatusForbidden)
+		return
+	}
+
+	// Posts reference the coterie, so detach them first
+	if _, err = db.Exec(r.Context(), "update post set coterie = null where coterie = $1", coterieName); err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -289,16 +286,9 @@ func ManageUser(w http.ResponseWriter, r *http.Request) {
 
 	username := r.Header.Get("X-username")
 	action := r.Header.Get("X-action")
-	// Decrypt modID
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	modID, err := middlewares.DecryptAES(encrypteduserId)
+	modID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -314,6 +304,24 @@ func ManageUser(w http.ResponseWriter, r *http.Request) {
 	if !isOwner && !isModerator {
 		http.Error(w, `{"error": "Permission denied. Only owners and moderators can manage users."}`, http.StatusForbidden)
 		return
+	}
+
+	// Moderators cannot act on staff; owners can.
+	if !isOwner {
+		var targetIsStaff bool
+		err = db.QueryRow(r.Context(), "select isowner or ismoderator or isdeveloper from users where username = $1", username).Scan(&targetIsStaff)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, `{"error": "User not found"}`, http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			serverError(w, r.Method+" "+r.URL.Path, err)
+			return
+		}
+		if targetIsStaff {
+			http.Error(w, `{"error": "Permission denied. Only owners can ban or unban staff."}`, http.StatusForbidden)
+			return
+		}
 	}
 
 	// Update the user's ban status based on action
@@ -346,8 +354,8 @@ func ManageUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func Admin(r chi.Router) {
-	r.With(RateLimit(5, 10*time.Minute)).Post("/admin/manage/badge", ManageBadge)
-	r.With(RateLimit(5, 10*time.Minute)).Post("/admin/manage/user", ManageUser)
-	r.With(RateLimit(5, 10*time.Minute)).Delete("/admin/manage/post", DeletePostAdmin)
-	r.With(RateLimit(5, 10*time.Minute)).Delete("/admin/manage/coterie", DeleteCoterieAdmin)
+	r.With(RateLimit(5, 10*time.Minute), requireActiveUser).Post("/admin/manage/badge", ManageBadge)
+	r.With(RateLimit(5, 10*time.Minute), requireActiveUser).Post("/admin/manage/user", ManageUser)
+	r.With(RateLimit(5, 10*time.Minute), requireActiveUser).Delete("/admin/manage/post", DeletePostAdmin)
+	r.With(RateLimit(5, 10*time.Minute), requireActiveUser).Delete("/admin/manage/coterie", DeleteCoterieAdmin)
 }

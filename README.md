@@ -9,8 +9,8 @@ Harbinger is the core Go-written API for NetSocial’s backend services. It mana
 
 ### Requirements
 
-- Go version **1.18.4 or higher**.
-- Properly configured `config.yaml` for optimal performance.
+- Go version **1.27.5 or higher**.
+- A configured `.env` (copy `.env.example`). An existing `config.yaml` is still read; environment variables override it.
 - Ensure the **`uuid-ossp`** extension is available on your database by running:
     ```sql
     CREATE EXTENSION "uuid-ossp";
@@ -35,7 +35,7 @@ Harbinger consists of **one main process** and **three assistant processes**:
   Modular route registration is handled via the Chi router, with each feature (admin, user, coterie, etc.) registering its own endpoints.
 
 - **Automatic Configuration & OpenAPI Generation:**  
-  On first run, Harbinger generates a `config.yaml` and an `openapi.json` reflecting the current API structure. The configuration file is validated for required fields and environment-specific checks.
+  Settings come from environment variables, `.env` or `config.yaml`, and are validated at startup. On first run, Harbinger generates an `openapi.json`.
 
 - **Dynamic Routing:**  
   Uses the Chi router for modular route registration, including admin, user, notification, coterie, authentication, stats, blogs, and partner endpoints. Each route group is isolated in its own Go file for maintainability.
@@ -81,8 +81,8 @@ Harbinger consists of **one main process** and **three assistant processes**:
 
 ### Setup
 
-1. Compile **Harbinger** for your server and run it.
-2. On the first run, it will generate a **config.yaml** and an **openapi.json**. Configure the configuration file; otherwise, it won't work.
+1. Copy **.env.example** to **.env** and fill in the required values.
+2. Compile **Harbinger** for your server and run it. It stops with a list of problems if any setting is missing or invalid.
 3. Ensure all **requirements** are met. If your environment is set to "production," it will check if your server meets the hardware requirements to host Harbinger.
 4. Ensure the database is **seeded** correctly. Although Seedey is good at its job, it might doze off sometimes, so double-check!
 5. For backup and restore, use Seedey's new commands to create and load database backups as needed.

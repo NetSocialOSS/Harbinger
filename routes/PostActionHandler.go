@@ -6,27 +6,24 @@ import (
 	"fmt"
 	"net/http"
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 	"time"
 
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func PostActions(w http.ResponseWriter, r *http.Request) {
 	postId := r.Header.Get("X-postId")
 	action := r.URL.Query().Get("action")
 	optionId := r.Header.Get("X-optionid")
-	encryptedUserID := r.Header.Get("X-userID")
-
 	if action != "like" && action != "unlike" && action != "vote" {
 		http.Error(w, `{"error": "Invalid action. Action must be 'like', 'unlike', or 'vote'."}`, http.StatusBadRequest)
 		return
 	}
 
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt user ID", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -61,18 +58,19 @@ func PostActions(w http.ResponseWriter, r *http.Request) {
 func handleLikeUnlike(w http.ResponseWriter, r *http.Request, db *pgxpool.Pool, userID, postId, action string) {
 	var query string
 	if action == "like" {
-		query = "UPDATE post SET hearts = hearts || array[$1] WHERE id = $2"
+		query = "UPDATE post SET hearts = array_append(hearts, $1) WHERE id = $2 AND NOT ($1 = ANY(coalesce(hearts, '{}')))"
 	} else {
 		query = "UPDATE post SET hearts = array_remove(hearts, $1) WHERE id = $2"
 	}
 
-	_, err := db.Exec(context.Background(), query, userID, postId)
+	result, err := db.Exec(context.Background(), query, userID, postId)
 	if err != nil {
 		http.Error(w, `{"error": "Failed to update post"}`, http.StatusInternalServerError)
 		return
 	}
 
-	if action == "like" {
+	// No rows means it was already liked, so do not notify the author again.
+	if action == "like" && result.RowsAffected() > 0 {
 		var likerDisplayName, authorId string
 		if err = db.QueryRow(r.Context(), "SELECT displayname FROM users WHERE id = $1", userID).Scan(&likerDisplayName); err != nil {
 			http.Error(w, "Error fetching display name", http.StatusInternalServerError)
@@ -90,7 +88,6 @@ func handleLikeUnlike(w http.ResponseWriter, r *http.Request, db *pgxpool.Pool, 
 				authorId, "like", fmt.Sprintf("%s liked your post!", likerDisplayName), fmt.Sprintf("/post/%s", postId))
 			if err != nil {
 				http.Error(w, "Error creating like notification", http.StatusInternalServerError)
-				println(err)
 				return
 			}
 		}
@@ -133,16 +130,15 @@ func handleVote(w http.ResponseWriter, r *http.Request, db *pgxpool.Pool, userID
 	WITH options AS (
 		SELECT jsonb_array_elements(poll->'options') AS opt
 		FROM post
-		WHERE id = $3
+		WHERE id = $2
 	)
 	SELECT EXISTS (
 		SELECT 1
 		FROM options
-		WHERE opt->>'id' = $1
-			AND $2 = ANY (SELECT jsonb_array_elements_text(opt->'votes'))
+		WHERE $1 = ANY (SELECT jsonb_array_elements_text(opt->'votes'))
 	)
 `
-	err = db.QueryRow(context.Background(), voteCheckQuery, optionId, userID, postId).Scan(&alreadyVoted)
+	err = db.QueryRow(context.Background(), voteCheckQuery, userID, postId).Scan(&alreadyVoted)
 	if err != nil {
 		http.Error(w, `{"error": "Failed to check vote status"}`, http.StatusInternalServerError)
 		return
@@ -167,7 +163,7 @@ SET poll = jsonb_set(
 	poll,
 	ARRAY['options', (matched_option.idx)::text, 'votes'],  -- Use an array for the path
 	COALESCE(
-		(poll->'options'->(matched_option.idx)::text->'votes') || to_jsonb($1::text),
+		(poll #> ARRAY['options', (matched_option.idx)::text, 'votes']) || to_jsonb($1::text),
 		to_jsonb(array[$1::text])
 	),
 	true
@@ -176,9 +172,13 @@ FROM matched_option
 WHERE post.id = $3;
 `
 
-	_, err = db.Exec(context.Background(), voteUpdateQuery, userID, optionId, postId)
+	result, err := db.Exec(context.Background(), voteUpdateQuery, userID, optionId, postId)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to cast vote"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	if result.RowsAffected() == 0 {
+		http.Error(w, `{"error": "Poll option not found"}`, http.StatusNotFound)
 		return
 	}
 

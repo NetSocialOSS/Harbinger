@@ -3,15 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io/ioutil"
 	"log"
 	"net/http"
+	"netsocial/config"
 	"netsocial/middlewares"
 	"netsocial/routes"
 	"netsocial/types"
 	"os"
 	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"netsocial/database"
@@ -19,13 +20,14 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
-	"github.com/goccy/go-yaml"
 )
 
-var configuration types.Config
-
 func main() {
-	ConfigHandler()
+	if err := config.Load(); err != nil {
+		log.Fatalf("[Harbinger] Invalid configuration (see .env.example):\n%v", err)
+	}
+	configuration := config.Get()
+	ensureOpenAPI(configuration)
 
 	port := configuration.Port
 
@@ -44,11 +46,16 @@ func main() {
 	defer database.Disconnect(db)
 
 	// Setup router and server
-	r := setupRouter(db)
+	r := setupRouter(db, configuration)
 
 	srv := &http.Server{
 		Addr:    ":" + strconv.Itoa(port),
 		Handler: r,
+		// Without these a slow client can hold connections open indefinitely.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	if configuration.Environment == "production" && configuration.Algor.RunModel {
@@ -65,11 +72,20 @@ func main() {
 	Gracey(srv)
 }
 
-func setupRouter(db *database.Database) *chi.Mux {
+func setupRouter(db *database.Database, configuration *types.Config) *chi.Mux {
 	r := chi.NewRouter()
 
+	// Session cookies are SameSite=None, so state-changing requests from any
+	// origin that is not on the list have to be refused here (CSRF).
+	csrf := http.NewCrossOriginProtection()
+	for _, origin := range configuration.AllowedOrigins {
+		if err := csrf.AddTrustedOrigin(origin); err != nil {
+			log.Fatalf("[Harbinger] Invalid allowed origin %q: %v", origin, err)
+		}
+	}
+
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{"https://*", "http://*"},
+		AllowedOrigins:   configuration.AllowedOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"*"},
 		ExposedHeaders:   []string{"Link"},
@@ -77,10 +93,14 @@ func setupRouter(db *database.Database) *chi.Mux {
 	}))
 
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
+	if configuration.TrustedIPHeader != "" {
+		r.Use(middleware.ClientIPFromHeader(configuration.TrustedIPHeader))
+	}
+	r.Use(csrf.Handler)
+	r.Use(middleware.RequestSize(1 << 20))
+	r.Use(middleware.SetHeader("X-Content-Type-Options", "nosniff"))
 	r.Use(middleware.CleanPath)
 	r.Use(middleware.Logger)
-	//r.Use(csrf.Protect([]byte(configuration.CsrfKey), csrf.Secure(true)))
 	r.Use(middleware.RequestID)
 
 	// Attach database middleware
@@ -113,7 +133,6 @@ func setupRouter(db *database.Database) *chi.Mux {
 	})
 
 	// Post Routes
-	r.Get("/link/extract", routes.ExtractLinkPreview)
 	routes.PostRoutes(r)
 
 	// Admin
@@ -149,16 +168,17 @@ func setupRouter(db *database.Database) *chi.Mux {
 	})
 
 	r.Get("/docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write([]byte(`
 			<!doctype html>
 			<html lang="en">
 				<head>
 				<meta charset="utf-8">
 				<title>NetSocial Internal API Docs -Elements</title>
-				<link rel="stylesheet" href="https://unpkg.com/@stoplight/elements/styles.min.css">
+				<link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@9.0.30/styles.min.css" integrity="sha384-iVQBHadsD+eV0M5+ubRCEVXrXEBj+BqcuwjUwPoVJc0Pb1fmrhYSAhL+BFProHdV" crossorigin="anonymous">
 				</head>
 				<body>
-				<script src="https://unpkg.com/@stoplight/elements/web-components.min.js"></script>
+				<script src="https://unpkg.com/@stoplight/elements@9.0.30/web-components.min.js" integrity="sha384-cUNgzzIq03hUQLuTMVBz8PsfjA7cwqO8gk+69PetkMuIIgt3N/ecXzm+ee34bsgK" crossorigin="anonymous"></script>
 				<elements-api
 					apiDescriptionUrl="/openapi"
 					layout="sidebar"
@@ -185,30 +205,7 @@ func NotFoundHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func ConfigHandler() {
-	if _, err := os.Stat("config.yaml"); os.IsNotExist(err) {
-		log.Println("[Harbinger] config.yaml not found. Creating a new config file...")
-		newconf := types.Config{}
-		middlewares.MakeConfig(newconf, "config.yaml")
-		log.Println("[Harbinger] config.yaml created successfully. Please configure it before running the server.")
-		os.Exit(0)
-	} else {
-		configFile, err := ioutil.ReadFile("config.yaml")
-		if err != nil {
-			log.Fatalf("[Harbinger] Failed to read config file: %v", err)
-		}
-		err = yaml.UnmarshalWithOptions(configFile, &configuration, yaml.DisallowUnknownField())
-		if err != nil {
-			log.Fatalf("[Harbinger] Failed to parse config file: %v", err)
-		}
-	}
-
-	// Perform additional server side config checks
-	if configuration.Environment == "production" {
-		log.Println("[Harbinger] Performing additional server requirement checks...")
-		ConfigChecks()
-	}
-
+func ensureOpenAPI(configuration *types.Config) {
 	// Check for OpenAPI file and create if not exists
 	if _, err := os.Stat("openapi.json"); os.IsNotExist(err) {
 		log.Println("[Harbinger] openapi.json not found. Creating a new OpenAPI file...")
@@ -235,50 +232,16 @@ func ConfigHandler() {
 			]
 		}`
 
-		if err := ioutil.WriteFile("openapi.json", []byte(openAPIContent), 0644); err != nil {
+		if err := os.WriteFile("openapi.json", []byte(openAPIContent), 0644); err != nil {
 			log.Fatalf("[Harbinger] Failed to write openapi.json: %v", err)
 		}
 		log.Println("[Harbinger] openapi.json created successfully.")
 	}
 }
 
-func ConfigChecks() {
-	if configuration.Port < 1024 || configuration.Port > 65535 {
-		log.Fatal("[Harbinger] Invalid port number. Please configure a port between 1024 and 65535.")
-	}
-
-	if configuration.Workers < 1 || configuration.Workers > 100 {
-		log.Fatal("[Harbinger] Insufficient worker threads for scalability. Configure between 1 and 100.")
-	}
-
-	if configuration.PsqlURL == "" {
-		log.Fatal("[Harbinger] No PostgreSQL URL provided. Please check config.yaml.")
-	}
-
-	if configuration.AESKey == "" {
-		log.Fatal("[Harbinger] No AES key provided. Please check config.yaml.")
-	} else if len(configuration.AESKey) != 32 {
-		log.Fatal("[Harbinger] Invalid AES key length. Must be 32 characters long.")
-	}
-
-	if configuration.Environment != "production" && configuration.Environment != "development" {
-		log.Fatal("[Harbinger] Environment not specified or invalid. Please set the environment in config.yaml to either 'development' or 'production'.")
-	}
-
-	if configuration.ApiVersion == "" {
-		log.Fatal("[Harbinger] API version not specified. Please set the API version in config.yaml.")
-	}
-
-	//if configuration.Environment == "production" && configuration.Algor.OllamaURL == "" {
-	//    log.Fatal("[Harbinger] ollama url not configured. Please set the it in config.yaml.")
-	//}
-
-	log.Println("[Harbinger] Server requirement checks passed successfully.")
-}
-
 func Gracey(srv *http.Server) {
 	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 
 	log.Println("[Gracey] Received shutdown signal, initiating gracey sequence...")

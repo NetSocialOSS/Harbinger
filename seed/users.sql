@@ -20,6 +20,7 @@ CREATE TABLE users (
     isprivatehearts boolean NOT NULL DEFAULT FALSE,
     isprivate boolean NOT NULL DEFAULT FALSE,
     links text[] DEFAULT '{}'::text[],
-    temp_password_expiry timestamp with time zone DEFAULT NULL CHECK (temp_password_expiry > CURRENT_TIMESTAMP),
+    temp_password_expiry timestamp with time zone DEFAULT NULL,
+    temp_password text DEFAULT NULL,
     createdat timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

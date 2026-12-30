@@ -3,7 +3,7 @@ package routes
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"sort"
 	"time"
 
@@ -13,7 +13,8 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Function to handle fetching a single post by ID from PostgreSQL
@@ -26,20 +27,20 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var scheduledFor *time.Time
+	var indexed bool
 	var image []string
 	var coterie *string
 	var hearts []string
 	var comments *string
-	var poll *string
+	var poll []byte
 
 	var post types.Post
 	query := `
-			select id, author, title, content, coterie, scheduledfor, image, poll, createdat, hearts, comments
+			select id, author, title, content, coterie, scheduledfor, image, poll, createdat, hearts, comments, isindexed
 			from post where id = $1`
 	err := db.QueryRow(context.Background(), query, postID).Scan(
-		&post.ID, &post.Author, &post.Title, &post.Content, &coterie, &scheduledFor, &image,
-		&poll, &post.CreatedAt, &hearts, &comments)
+		&post.ID, &post.Author, &post.Title, &post.Content, &coterie, &post.ScheduledFor, &image,
+		&poll, &post.CreatedAt, &hearts, &comments, &indexed)
 
 	if comments != nil && *comments != "" {
 		var commentList []types.Comment
@@ -64,26 +65,30 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 
 	// Handle error if the query fails
 	if err != nil {
-		if err.Error() == "no rows in result set" {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "Post not found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, fmt.Sprintf("Failed to fetch post: %v", err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
-	// Assign the scheduledFor time if it's not NULL
-	if scheduledFor != nil {
-		err = post.ScheduledFor.Scan(*scheduledFor)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to scan scheduledFor time: %v", err), http.StatusInternalServerError)
-			return
+	// Members-only and not-yet-published posts look the same as missing ones.
+	viewer := optionalUserID(r)
+	if viewer != post.Author {
+		visible := post.ScheduledFor == nil || !post.ScheduledFor.After(time.Now())
+		if visible && !indexed {
+			visible = false
+			if viewer != "" && coterie != nil {
+				err = db.QueryRow(r.Context(), "select exists (select 1 from coterie where name = $1 and $2 = any(members))", *coterie, viewer).Scan(&visible)
+				if err != nil {
+					serverError(w, r.Method+" "+r.URL.Path, err)
+					return
+				}
+			}
 		}
-	} else {
-		// Set to an empty time value
-		err = post.ScheduledFor.Scan(time.Time{})
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to scan empty time: %v", err), http.StatusInternalServerError)
+		if !visible {
+			http.Error(w, "Post not found", http.StatusNotFound)
 			return
 		}
 	}
@@ -110,22 +115,9 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Handle the poll
-	if poll != nil {
-		var decodedPoll []types.Poll
-		err := json.Unmarshal([]byte(*poll), &decodedPoll)
-
-		// If unmarshalling into a slice fails, try unmarshalling into a single Poll object
-		if err != nil {
-			var singlePoll types.Poll
-			if err := json.Unmarshal([]byte(*poll), &singlePoll); err != nil {
-				http.Error(w, fmt.Sprintf("Failed to decode poll: %v", err), http.StatusInternalServerError)
-				return
-			}
-			// Convert single poll to a slice
-			decodedPoll = append(decodedPoll, singlePoll)
-		}
-
-		post.Poll = decodedPoll
+	if post.Poll, err = decodePoll(poll); err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
 	}
 
 	// Fetch author details
@@ -136,7 +128,7 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 		&author.Username, &author.IsVerified, &author.IsOrganisation, &author.ProfileBanner, &author.ProfilePicture,
 		&author.IsDeveloper, &author.IsPartner, &author.IsOwner, &author.IsModerator, &author.CreatedAt)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to fetch author details: %v", err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -151,7 +143,7 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 			&commentAuthor.IsOwner, &commentAuthor.IsModerator, &commentAuthor.IsDeveloper)
 
 		// Handle if no rows were returned (author doesn't exist)
-		if err != nil && err.Error() == "no rows in result set" {
+		if err != nil && errors.Is(err, pgx.ErrNoRows) {
 			commentAuthor.Username = "Unknown"
 			commentAuthor.IsVerified = false
 			commentAuthor.IsOrganisation = false
@@ -160,7 +152,7 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 			commentAuthor.IsModerator = false
 			commentAuthor.IsDeveloper = false
 		} else if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to fetch author details for comment: %v", err), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -203,24 +195,7 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 		heartsWithUsernames = append(heartsWithUsernames, heartAuthor.Username)
 	}
 
-	// Calculate total votes for polls if applicable
-	if post.Poll != nil {
-		totalVotes := 0
-		for i := range post.Poll {
-			for j := range post.Poll[i].Options {
-				// Calculate the vote count from the Votes field
-				optionVoteCount := len(post.Poll[i].Options[j].Votes)
-				totalVotes += optionVoteCount
-
-				// Set the VoteCount for the option
-				post.Poll[i].Options[j].VoteCount = optionVoteCount
-			}
-		}
-		// Set total votes for the poll
-		if len(post.Poll) > 0 {
-			post.Poll[0].TotalVotes = totalVotes
-		}
-	}
+	hideVotes(post.Poll)
 
 	// Construct the response data
 	responseData := map[string]interface{}{
@@ -254,7 +229,7 @@ func GetPostById(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if err := json.NewEncoder(w).Encode(responseData); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 }

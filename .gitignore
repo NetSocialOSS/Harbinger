@@ -13,6 +13,8 @@
 
 # ENV
 *.env
+.env.*
+!.env.example
 
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
@@ -23,3 +25,7 @@
 # Go workspace file
 go.work
 config.yaml
+
+# Database dumps contain user data
+backups/*
+!backups/.gitkeep

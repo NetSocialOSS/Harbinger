@@ -2,27 +2,19 @@ package routes
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func GetAllNotifications(w http.ResponseWriter, r *http.Request) {
-	encryptedUserID := r.Header.Get("X-userID")
-	if encryptedUserID == "" {
-		http.Error(w, `{"error": "userId query parameter is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to decrypt user ID"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -36,7 +28,7 @@ func GetAllNotifications(w http.ResponseWriter, r *http.Request) {
 		"SELECT id, type, content, link, isread, createdat FROM notifications WHERE userid = $1 ORDER BY createdat DESC",
 		userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error": "Error fetching notifications: %v"}`, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	defer rows.Close()
@@ -66,15 +58,9 @@ func GetAllNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteAllNotifications(w http.ResponseWriter, r *http.Request) {
-	encryptedUserID := r.Header.Get("X-userID")
-	if encryptedUserID == "" {
-		http.Error(w, `{"error": "userId query parameter is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to decrypt user ID"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -86,7 +72,7 @@ func DeleteAllNotifications(w http.ResponseWriter, r *http.Request) {
 
 	_, err = dbPool.Exec(r.Context(), "DELETE FROM notifications WHERE userid = $1", userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error": "Error deleting notifications: %v"}`, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -96,15 +82,9 @@ func DeleteAllNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteNotification(w http.ResponseWriter, r *http.Request) {
-	encryptedUserID := r.Header.Get("X-userID")
-	if encryptedUserID == "" {
-		http.Error(w, `{"error": "userId query parameter is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to decrypt user ID"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -124,7 +104,7 @@ func DeleteNotification(w http.ResponseWriter, r *http.Request) {
 		"DELETE FROM notifications WHERE id = $1 AND userid = $2",
 		notificationID, userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error": "Error deleting notification: %v"}`, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -139,15 +119,9 @@ func DeleteNotification(w http.ResponseWriter, r *http.Request) {
 }
 
 func MarkAllNotificationsRead(w http.ResponseWriter, r *http.Request) {
-	encryptedUserID := r.Header.Get("X-userID")
-	if encryptedUserID == "" {
-		http.Error(w, `{"error": "userId query parameter is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to decrypt user ID"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -159,7 +133,7 @@ func MarkAllNotificationsRead(w http.ResponseWriter, r *http.Request) {
 
 	_, err = dbPool.Exec(r.Context(), "UPDATE notifications SET isread = TRUE WHERE userid = $1", userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error": "Error marking notifications as read: %v"}`, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -169,15 +143,9 @@ func MarkAllNotificationsRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func MarkNotificationRead(w http.ResponseWriter, r *http.Request) {
-	encryptedUserID := r.Header.Get("X-userID")
-	if encryptedUserID == "" {
-		http.Error(w, `{"error": "userId query parameter is required"}`, http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to decrypt user ID"}`, http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -197,7 +165,7 @@ func MarkNotificationRead(w http.ResponseWriter, r *http.Request) {
 		"UPDATE notifications SET isread = TRUE WHERE id = $1 AND userid = $2",
 		notificationID, userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error": "Error marking notification as read: %v"}`, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -211,10 +179,10 @@ func MarkNotificationRead(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"message": "Notification marked as read successfully"})
 }
 
-func Notification(r *chi.Mux) {
-	r.Get("/notification/@all", GetAllNotifications)
-	r.With(RateLimit(5, 5*time.Minute)).Delete("/notification/delete/@all", DeleteAllNotifications)
-	r.With(RateLimit(5, 5*time.Minute)).Delete("/notification/delete/{id}", DeleteNotification)
-	r.Put("/notification/mark-read/@all", MarkAllNotificationsRead)
-	r.Put("/notification/mark-read/{id}", MarkNotificationRead)
+func Notification(r chi.Router) {
+	r.With(requireActiveUser).Get("/notification/@all", GetAllNotifications)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Delete("/notification/delete/@all", DeleteAllNotifications)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Delete("/notification/delete/{id}", DeleteNotification)
+	r.With(requireActiveUser).Put("/notification/mark-read/@all", MarkAllNotificationsRead)
+	r.With(requireActiveUser).Put("/notification/mark-read/{id}", MarkNotificationRead)
 }

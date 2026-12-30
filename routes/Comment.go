@@ -3,16 +3,16 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 )
 
@@ -30,15 +30,9 @@ func AddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	authorID, err := middlewares.DecryptAES(encrypteduserId)
+	authorID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -52,7 +46,7 @@ func AddComment(w http.ResponseWriter, r *http.Request) {
 	var author types.User
 	err = db.QueryRow(context.Background(), `select id, isbanned from users where id = $1`, authorID).Scan(&author.ID, &author.IsBanned)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, `{"error": "Author not found"}`, http.StatusBadRequest)
 			return
 		}
@@ -68,45 +62,24 @@ func AddComment(w http.ResponseWriter, r *http.Request) {
 	// Serialize the comment to JSON
 	commentJSON, err := json.Marshal(comment)
 	if err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
-	// Retrieve the current comments for the post as raw JSON bytes
-	var currentCommentsBytes []byte
-	err = db.QueryRow(context.Background(), `select comments from post where id = $1`, postID).Scan(&currentCommentsBytes)
-	if err != nil && err != pgx.ErrNoRows {
-		http.Error(w, `{"error": "Failed to retrieve current comments"}`, http.StatusInternalServerError)
-		println(err.Error())
-		return
-	}
-
-	// Unmarshal the current comments bytes into a slice of json.RawMessage
-	var currentComments []json.RawMessage
-	if len(currentCommentsBytes) > 0 {
-		err = json.Unmarshal(currentCommentsBytes, &currentComments)
-		if err != nil {
-			http.Error(w, `{"error": "Failed to unmarshal current comments"}`, http.StatusInternalServerError)
-			return
-		}
-	}
-
-	// Append the new comment to the existing comments
-	currentComments = append(currentComments, json.RawMessage(commentJSON))
-
-	// Update the post with the new comment
-	updatedCommentsJSON, err := json.Marshal(currentComments)
+	// Appended in a single statement so that simultaneous comments are not lost.
+	// Very old rows hold one bare object instead of an array.
+	result, err := db.Exec(r.Context(), `
+		update post set comments = case jsonb_typeof(comments)
+			when 'array' then comments
+			when 'object' then jsonb_build_array(comments)
+			else '[]'::jsonb end || jsonb_build_array($1::jsonb)
+		where id = $2`, string(commentJSON), postID)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to serialize updated comments"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
-
-	_, err = db.Exec(context.Background(), `
-	update post
-	set comments = $1
-	where id = $2
-`, updatedCommentsJSON, postID)
-	if err != nil {
-		http.Error(w, `{"error": "Failed to add comment to post"}`, http.StatusInternalServerError)
+	if result.RowsAffected() == 0 {
+		http.Error(w, `{"error": "Post not found"}`, http.StatusNotFound)
 		return
 	}
 
@@ -120,14 +93,13 @@ func AddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Skip notification if the user is liking their own post
+	// Skip notification if the user is commenting on their own post
 	if authorID != authorId {
 		_, err = db.Exec(r.Context(),
 			"insert into notifications (userid, type, content, link) values ($1, $2, $3, $4)",
-			authorId, "like", fmt.Sprintf("you've received a comment on your post by %s!", commenterDisplayName), fmt.Sprintf("/post/%s", postID))
+			authorId, "comment", fmt.Sprintf("you've received a comment on your post by %s!", commenterDisplayName), fmt.Sprintf("/post/%s", postID))
 		if err != nil {
-			http.Error(w, "Error creating like notification", http.StatusInternalServerError)
-			println(err)
+			http.Error(w, "Error creating comment notification", http.StatusInternalServerError)
 			return
 		}
 	}

@@ -3,15 +3,17 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"netsocial/database"
 	"netsocial/middlewares"
+	"netsocial/types"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // CheckCoterieChatAllowed checks if chat is allowed in the specified coterie.
@@ -32,10 +34,10 @@ func CheckCoterieChatAllowed(next http.Handler) http.Handler {
 		var isChatAllowed bool
 		err := db.QueryRow(context.Background(), "select ischatallowed from coterie where name = $1", coterieName).Scan(&isChatAllowed)
 		if err != nil {
-			if err == pgx.ErrNoRows {
+			if errors.Is(err, pgx.ErrNoRows) {
 				http.Error(w, `{"error": "Coterie not found"}`, http.StatusNotFound)
 			} else {
-				http.Error(w, `{"error": "Database error: `+err.Error()+`"}`, http.StatusInternalServerError)
+				serverError(w, r.Method+" "+r.URL.Path, err)
 			}
 			return
 		}
@@ -65,22 +67,16 @@ func PostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encrypteduserId)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
 	var memberExists bool
 	err = db.QueryRow(context.Background(), "select exists (select 1 from coterie where name = $1 and $2 = any(members))", coterieName, userID).Scan(&memberExists)
 	if err != nil {
-		http.Error(w, `{"error": "Database error: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -91,17 +87,17 @@ func PostMessage(w http.ResponseWriter, r *http.Request) {
 
 	encryptedContent, err := middlewares.EncryptAES(content)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to encrypt message: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
 	_, err = db.Exec(
 		context.Background(),
-		"insert into messages (id, coterie, userid, content, createdat) values ($1, $2, $3, $4, $5)",
-		uuid.New().String(), coterieName, userID, encryptedContent, time.Now(),
+		"insert into messages (id, coterie, userid, content, type, createdat) values ($1, $2, $3, $4, $5, $6)",
+		uuid.New().String(), coterieName, userID, encryptedContent, string(types.MessageTypeMessage), time.Now().UTC(),
 	)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to post message: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -124,22 +120,16 @@ func FetchMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encrypteduserId)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
 	var memberExists bool
 	err = db.QueryRow(context.Background(), "select exists (select 1 from coterie where name = $1 and $2 = any(members))", coterieName, userID).Scan(&memberExists)
 	if err != nil {
-		http.Error(w, `{"error": "Database error: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -148,9 +138,9 @@ func FetchMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := db.Query(context.Background(), "select content, createdat, user_id from messages where coterie = $1 order by createdat desc", coterieName)
+	rows, err := db.Query(context.Background(), "select content, createdat, userid from messages where coterie = $1 order by createdat desc", coterieName)
 	if err != nil {
-		http.Error(w, `{"error": "Failed to fetch messages: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	defer rows.Close()
@@ -161,19 +151,19 @@ func FetchMessages(w http.ResponseWriter, r *http.Request) {
 		var createdAt time.Time
 
 		if err := rows.Scan(&content, &createdAt, &userID); err != nil {
-			http.Error(w, `{"error": "Error reading message data: `+err.Error()+`"}`, http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
 		decryptedContent, err := middlewares.DecryptAES(content)
 		if err != nil {
-			http.Error(w, `{"error": "Error decrypting message content: `+err.Error()+`"}`, http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
 		var username, profilePicture string
-		if err := db.QueryRow(context.Background(), "select username, profilepicture from users where id = $1", userID).Scan(&username, &profilePicture); err != nil {
-			http.Error(w, `{"error": "Error fetching user data: `+err.Error()+`"}`, http.StatusInternalServerError)
+		if err := db.QueryRow(context.Background(), "select username, coalesce(profilepicture, '') from users where id = $1", userID).Scan(&username, &profilePicture); err != nil {
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -189,11 +179,11 @@ func FetchMessages(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(messages); err != nil {
-		http.Error(w, `{"error": "Failed to encode messages: `+err.Error()+`"}`, http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 	}
 }
 
-func HavokRoutes(r *chi.Mux) {
-	r.With(CheckCoterieChatAllowed).Post("/new/message", PostMessage)
-	r.With(CheckCoterieChatAllowed).Get("/messages/@all", FetchMessages)
+func HavokRoutes(r chi.Router) {
+	r.With(requireActiveUser, CheckCoterieChatAllowed).Post("/new/message", PostMessage)
+	r.With(requireActiveUser, CheckCoterieChatAllowed).Get("/messages/@all", FetchMessages)
 }

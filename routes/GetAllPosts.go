@@ -11,27 +11,47 @@ import (
 	"netsocial/types"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgtype"
-	"github.com/jackc/pgx/v4/pgxpool"
-	"github.com/karlseguin/ccache/v2"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/karlseguin/ccache/v3"
 )
 
 var (
-	userCache = ccache.New(ccache.Configure().MaxSize(1000).ItemsToPrune(100))
-	postCache = ccache.New(ccache.Configure().MaxSize(1000).ItemsToPrune(100))
-
-	// HTTP client with connection pooling
-	httpClient = &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:        10,
-			MaxIdleConnsPerHost: 10,
-			IdleConnTimeout:     30 * time.Second,
-		},
-		Timeout: 10 * time.Second,
-	}
-	post   types.Post
-	author types.Author
+	authorCache   = ccache.New(ccache.Configure[types.Author]().MaxSize(1000))
+	usernameCache = ccache.New(ccache.Configure[string]().MaxSize(1000))
+	postCache     = ccache.New(ccache.Configure[[]map[string]interface{}]().MaxSize(10))
 )
+
+// decodePoll reads a stored poll, which is either one object or an array.
+func decodePoll(raw []byte) ([]types.Poll, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var polls []types.Poll
+	if err := json.Unmarshal(raw, &polls); err == nil {
+		return polls, nil
+	}
+	var single types.Poll
+	if err := json.Unmarshal(raw, &single); err != nil {
+		return nil, err
+	}
+	return []types.Poll{single}, nil
+}
+
+// hideVotes replaces voter IDs with counts before a poll is sent to clients.
+func hideVotes(polls []types.Poll) {
+	total := 0
+	for i := range polls {
+		for j := range polls[i].Options {
+			option := &polls[i].Options[j]
+			option.VoteCount = len(option.Votes)
+			option.Votes = nil
+			total += option.VoteCount
+		}
+	}
+	if len(polls) > 0 {
+		polls[0].TotalVotes = total
+	}
+}
 
 func init() {
 	go purgeCachePeriodically() // Start cache purging routine
@@ -43,7 +63,8 @@ func purgeCachePeriodically() {
 
 	for {
 		<-ticker.C
-		userCache.Clear() // Purge user cache
+		authorCache.Clear()
+		usernameCache.Clear()
 		postCache.Clear() // Purge post cache
 	}
 }
@@ -64,14 +85,14 @@ func GetAllPosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := `SELECT id, title, content, author, coterie, scheduledfor, image, poll, createdat, hearts, comments, isIndexed
+	query := `SELECT id, title, content, author, coalesce(coterie, ''), scheduledfor, image, poll, createdat, hearts, comments, isIndexed
 			FROM post
-			WHERE isIndexed = true
+			WHERE isIndexed = true AND (scheduledfor is null or scheduledfor <= (now() at time zone 'utc'))
 			ORDER BY createdat DESC`
 
 	rows, err := db.Query(ctx, query)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	defer rows.Close()
@@ -80,51 +101,39 @@ func GetAllPosts(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var post types.Post
 		var commentsJSON []byte
-		var pollJSON *string
-		var scheduledFor pgtype.Timestamptz
+		var pollJSON []byte
 
 		err := rows.Scan(
-			&post.ID, &post.Title, &post.Content, &post.Author, &post.Coterie, &scheduledFor,
+			&post.ID, &post.Title, &post.Content, &post.Author, &post.Coterie, &post.ScheduledFor,
 			&post.Image, &pollJSON, &post.CreatedAt, &post.Hearts,
 			&commentsJSON, &post.Indexing,
 		)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
-
-		post.ScheduledFor = scheduledFor
 
 		if err := json.Unmarshal(commentsJSON, &post.Comments); err != nil {
 			post.Comments = nil
 		}
 
-		if pollJSON != nil {
-			var decodedPoll []types.Poll
-			if err := json.Unmarshal([]byte(*pollJSON), &decodedPoll); err != nil {
-				var singlePoll types.Poll
-				if err := json.Unmarshal([]byte(*pollJSON), &singlePoll); err != nil {
-					http.Error(w, fmt.Sprintf("Failed to decode poll: %v", err), http.StatusInternalServerError)
-					return
-				}
-				decodedPoll = append(decodedPoll, singlePoll)
-			}
-			post.Poll = decodedPoll
+		if post.Poll, err = decodePoll(pollJSON); err != nil {
+			serverError(w, r.Method+" "+r.URL.Path, err)
+			return
 		}
 
 		posts = append(posts, post)
 	}
 
 	var visiblePosts []map[string]interface{}
-	now := time.Now().UTC()
 	for _, post := range posts {
 		if !post.Indexing {
 			continue
 		}
 
 		var author types.Author
-		if cachedAuthor := userCache.Get(post.Author); cachedAuthor != nil {
-			author = cachedAuthor.Value().(types.Author)
+		if cachedAuthor := authorCache.Get(post.Author); cachedAuthor != nil {
+			author = cachedAuthor.Value()
 		} else {
 			authorQuery := `SELECT username, isverified, isorganisation, profilebanner, profilepicture, 
 							isdeveloper, isowner, ismoderator, ispartner, isprivate
@@ -137,30 +146,14 @@ func GetAllPosts(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			userCache.Set(post.Author, author, 3*time.Minute)
+			authorCache.Set(post.Author, author, 3*time.Minute)
 		}
 
 		if author.IsPrivate {
 			continue
 		}
 
-		if post.ScheduledFor.Status == pgtype.Present && post.ScheduledFor.Time.After(now) {
-			continue
-		}
-
-		if post.Poll != nil {
-			totalVotes := 0
-			for _, poll := range post.Poll {
-				for j := range poll.Options {
-					totalVotes += len(poll.Options[j].Votes)
-					poll.Options[j].VoteCount = len(poll.Options[j].Votes)
-					poll.Options[j].Votes = nil
-				}
-			}
-			if len(post.Poll) > 0 {
-				post.Poll[0].TotalVotes = totalVotes
-			}
-		}
+		hideVotes(post.Poll)
 
 		var heartsDetails []string
 		for _, heart := range post.Hearts {
@@ -169,21 +162,16 @@ func GetAllPosts(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			if cachedAuthor := userCache.Get(userID.String()); cachedAuthor != nil {
-				author := cachedAuthor.Value().(types.Author)
-				heartsDetails = append(heartsDetails, author.Username)
-			} else {
-				var heartAuthor types.Author
-				err := db.QueryRow(ctx,
-					`SELECT username FROM users WHERE id = $1`,
-					userID.String(),
-				).Scan(&heartAuthor.Username)
-				if err != nil {
-					continue
-				}
-				heartsDetails = append(heartsDetails, heartAuthor.Username)
-				userCache.Set(userID.String(), heartAuthor, 3*time.Minute)
+			if cached := usernameCache.Get(userID.String()); cached != nil {
+				heartsDetails = append(heartsDetails, cached.Value())
+				continue
 			}
+			var username string
+			if err := db.QueryRow(ctx, `SELECT username FROM users WHERE id = $1`, userID.String()).Scan(&username); err != nil {
+				continue
+			}
+			heartsDetails = append(heartsDetails, username)
+			usernameCache.Set(userID.String(), username, 3*time.Minute)
 		}
 
 		postResponse := map[string]interface{}{
@@ -207,8 +195,8 @@ func GetAllPosts(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 
-		if post.ScheduledFor.Status == pgtype.Present && !post.ScheduledFor.Time.IsZero() {
-			postResponse["scheduledFor"] = post.ScheduledFor.Time
+		if post.ScheduledFor != nil {
+			postResponse["scheduledFor"] = post.ScheduledFor
 		}
 
 		visiblePosts = append(visiblePosts, postResponse)

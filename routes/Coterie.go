@@ -12,18 +12,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgtype"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
-)
-
-var (
-	coterie types.Coterie
 )
 
 func getUserDetails(db *pgxpool.Pool, userID uuid.UUID, cache map[uuid.UUID]map[string]string) (map[string]string, error) {
@@ -32,7 +25,7 @@ func getUserDetails(db *pgxpool.Pool, userID uuid.UUID, cache map[uuid.UUID]map[
 	}
 
 	var user types.User
-	err := db.QueryRow(context.Background(), `select id, username, profilepicture from users where id = $1`, userID).Scan(&user.ID, &user.Username, &user.ProfilePicture)
+	err := db.QueryRow(context.Background(), `select id, username, coalesce(profilepicture, '') from users where id = $1`, userID).Scan(&user.ID, &user.Username, &user.ProfilePicture)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +48,7 @@ func GetAllCoterie(w http.ResponseWriter, r *http.Request) {
 			order by createdat asc;
 	`)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	defer rows.Close()
@@ -65,7 +58,7 @@ func GetAllCoterie(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var coterie types.Coterie
 		if err := rows.Scan(&coterie.ID, &coterie.Name, &coterie.Description, &coterie.CreatedAt, &coterie.Avatar, &coterie.Banner, &coterie.Members, &coterie.IsVerified, &coterie.IsOrganisation); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -74,7 +67,7 @@ func GetAllCoterie(w http.ResponseWriter, r *http.Request) {
 					select count(*) from post where coterie = $1
 			`, coterie.Name).Scan(&postCount)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -99,7 +92,7 @@ func GetAllCoterie(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := rows.Err(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -124,7 +117,7 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 
 	err := db.QueryRow(context.Background(), `
 	select id, name, description, members, owner, createdat, banner, avatar, ischatallowed, isverified, isorganisation, roles, bannedmembers
-	from coterie where name ilike $1
+	from coterie where lower(name) = lower($1)
 `, coterieName).Scan(
 		&coterie.ID,
 		&coterie.Name,
@@ -142,11 +135,11 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "Coterie not found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -169,7 +162,7 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 	}
 	ownerDetails, err := getUserDetails(db, ownerUUID, userIDToDetails)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -237,7 +230,7 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 	var postCount int
 	err = db.QueryRow(context.Background(), `select count(*) from post where coterie = $1`, coterie.Name).Scan(&postCount)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 	result["TotalPosts"] = postCount
@@ -246,31 +239,34 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 	var posts []map[string]interface{}
 	if action == "posts" || action == "" || action == "all" {
 
+		// Members-only posts are left out unless the caller is a member.
+		viewer := optionalUserID(r)
+		isMember := viewer != "" && contains(coterie.Members, viewer)
 		rows, err := db.Query(context.Background(), `
 			select id, title, content, author, scheduledfor, image, hearts, createdat, poll, comments
-			from post where coterie = $1 order by createdat desc
-		`, coterie.Name)
+			from post where coterie = $1 and (isindexed or $2::bool)
+			and (scheduledfor is null or scheduledfor <= (now() at time zone 'utc'))
+			order by createdat desc
+		`, coterie.Name, isMember)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 		defer rows.Close()
-		var scheduledFor pgtype.Timestamptz
-		var pollJSON *json.RawMessage
-		var commentsJSON pgtype.Text
 
 		for rows.Next() {
 			var post types.Post
-			err := rows.Scan(&post.ID, &post.Title, &post.Content, &post.Author, &scheduledFor, &post.Image, &post.Hearts, &post.CreatedAt, &pollJSON, &commentsJSON)
+			var pollJSON, commentsJSON []byte
+			err := rows.Scan(&post.ID, &post.Title, &post.Content, &post.Author, &post.ScheduledFor, &post.Image, &post.Hearts, &post.CreatedAt, &pollJSON, &commentsJSON)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				serverError(w, r.Method+" "+r.URL.Path, err)
 				return
 			}
 
-			if commentsJSON.Status == pgtype.Present {
+			if len(commentsJSON) > 0 {
 				var commentList []types.Comment
-				if err := json.Unmarshal([]byte(commentsJSON.String), &commentList); err != nil {
-					http.Error(w, fmt.Sprintf("Failed to decode comments: %v", err), http.StatusInternalServerError)
+				if err := json.Unmarshal(commentsJSON, &commentList); err != nil {
+					serverError(w, r.Method+" "+r.URL.Path, err)
 					return
 				}
 				post.Comments = commentList
@@ -278,26 +274,15 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 				post.Comments = []types.Comment{}
 			}
 
-			// Only unmarshal poll if it is not nil
-			if pollJSON != nil {
-				if err := json.Unmarshal(*pollJSON, &post.Poll); err != nil {
-					http.Error(w, "Error decoding poll data: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-
-			var now = time.Now()
-
-			if post.ScheduledFor.Status == pgtype.Present &&
-				!post.ScheduledFor.Time.IsZero() &&
-				post.ScheduledFor.Time.After(now) {
-				continue
+			if post.Poll, err = decodePoll(pollJSON); err != nil {
+				serverError(w, r.Method+" "+r.URL.Path, err)
+				return
 			}
 
 			var author types.User
-			err = db.QueryRow(context.Background(), `select id, username, profilepicture, profilebanner, isverified, isorganisation, isdeveloper, ispartner, isowner, ismoderator from users where id = $1`, post.Author).Scan(&author.ID, &author.Username, &author.ProfilePicture, &author.ProfileBanner, &author.IsVerified, &author.IsOrganisation, &author.IsDeveloper, &author.IsPartner, &author.IsOwner, &author.IsModerator)
+			err = db.QueryRow(context.Background(), `select id, username, coalesce(profilepicture, ''), profilebanner, isverified, isorganisation, isdeveloper, ispartner, isowner, ismoderator from users where id = $1`, post.Author).Scan(&author.ID, &author.Username, &author.ProfilePicture, &author.ProfileBanner, &author.IsVerified, &author.IsOrganisation, &author.IsDeveloper, &author.IsPartner, &author.IsOwner, &author.IsModerator)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				serverError(w, r.Method+" "+r.URL.Path, err)
 				return
 			}
 
@@ -315,26 +300,7 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 				}
 				heartsDetails = append(heartsDetails, details["username"])
 			}
-			// Process polls
-			if post.Poll != nil {
-				totalVotes := 0
-				for i := range post.Poll {
-					for j := range post.Poll[i].Options {
-						optionVoteCount := len(post.Poll[i].Options[j].Votes)
-						totalVotes += optionVoteCount
-						post.Poll[i].Options[j].Votes = nil
-						post.Poll[i].Options[j].VoteCount = optionVoteCount
-					}
-				}
-				if len(post.Poll) > 0 {
-					post.Poll[0].TotalVotes = totalVotes
-				}
-			}
-
-			now = time.Now()
-			if post.ScheduledFor.Status == pgtype.Present && !post.ScheduledFor.Time.IsZero() && post.ScheduledFor.Time.After(now) {
-				continue
-			}
+			hideVotes(post.Poll)
 
 			postMap := map[string]interface{}{
 				"_id":           post.ID,
@@ -357,7 +323,7 @@ func GetCoterieByName(w http.ResponseWriter, r *http.Request) {
 					"username":       author.Username,
 				},
 			}
-			if post.ScheduledFor.Status == pgtype.Present && !post.ScheduledFor.Time.IsZero() {
+			if post.ScheduledFor != nil {
 				postMap["scheduledFor"] = post.ScheduledFor
 			}
 			posts = append(posts, postMap)
@@ -378,35 +344,14 @@ func AddNewCoterie(w http.ResponseWriter, r *http.Request) {
 
 	title := r.Header.Get("X-name")
 
-	// Decrypt the user ID
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	owner, err := middlewares.DecryptAES(encrypteduserId)
+	owner, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
 	if title == "" {
 		http.Error(w, "Coterie name cannot be blank", http.StatusBadRequest)
-		return
-	}
-
-	// Ensure the user struct matches the correct type for the database schema
-	var user types.User
-	err = db.QueryRow(context.Background(), "select id from users where id = $1", owner).Scan(&user.ID)
-	if err != nil {
-		http.Error(w, "Error checking owner existence: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Check if the user is banned
-	if user.IsBanned {
-		http.Error(w, "User is banned", http.StatusForbidden)
 		return
 	}
 
@@ -422,10 +367,10 @@ func AddNewCoterie(w http.ResponseWriter, r *http.Request) {
 	_, err = db.Exec(context.Background(), `
     insert into coterie (name, description, members, owner, createdat)
     values ($1, $2, $3, $4, $5)`,
-		title, "", []string{owner}, owner, time.Now(),
+		title, "", []string{owner}, owner, time.Now().UTC(),
 	)
 	if err != nil {
-		http.Error(w, "Failed to create coterie: "+err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -444,40 +389,20 @@ func CoterieMembership(w http.ResponseWriter, r *http.Request) {
 	coterieName := r.Header.Get("X-name")
 	action := r.Header.Get("X-action")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	userID, err := middlewares.DecryptAES(encrypteduserId)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
-	// Check if user exists
-	var user types.User
-	err = db.QueryRow(context.Background(), "select username from users where id = $1", userID).Scan(&user.Username)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			http.Error(w, "User not found", http.StatusNotFound)
-		} else {
-			http.Error(w, "Database error", http.StatusInternalServerError)
-		}
-		return
-	}
-
-	if user.IsBanned {
-		http.Error(w, "User is banned", http.StatusForbidden)
-		return
-	}
-
-	// Find coterie
-	var coterie types.Coterie
-	err = db.QueryRow(context.Background(), "select id from coterie where name = $1", coterieName).Scan(&coterie.Name)
+	var isBanned bool
+	err = db.QueryRow(r.Context(), "select $2 = any(coalesce(bannedmembers, '{}')) from coterie where name = $1", coterieName, userID).Scan(&isBanned)
 	if err != nil {
 		http.Error(w, "Coterie not found", http.StatusNotFound)
+		return
+	}
+	if isBanned && action == "join" {
+		http.Error(w, "You are banned from this coterie", http.StatusForbidden)
 		return
 	}
 
@@ -485,11 +410,11 @@ func CoterieMembership(w http.ResponseWriter, r *http.Request) {
 	case "join":
 		// Add user to the coterie
 		_, err = db.Exec(context.Background(), `
-					update coterie set members = array_append(members, $1) where name = $2`,
+					update coterie set members = array_append(members, $1) where name = $2 and not ($1 = any(members))`,
 			userID, coterieName,
 		)
 		if err != nil {
-			http.Error(w, "Failed to join coterie: "+err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -505,7 +430,7 @@ func CoterieMembership(w http.ResponseWriter, r *http.Request) {
 			userID, coterieName,
 		)
 		if err != nil {
-			http.Error(w, "Failed to leave coterie: "+err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
@@ -525,15 +450,9 @@ func SetWarningLimit(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	limitStr := r.URL.Query().Get("limitnumber")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	ownerID, err := middlewares.DecryptAES(encrypteduserId)
+	ownerID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -587,16 +506,17 @@ func UpdateCoterie(w http.ResponseWriter, r *http.Request) {
 	newAvatar := r.URL.Query().Get("newAvatar")
 	isChatAllowedStr := r.URL.Query().Get("isChatAllowed")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	ownerID, err := authenticatedUserID(r)
+	if err != nil {
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
-	ownerID, err := middlewares.DecryptAES(encrypteduserId)
-	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
-		return
+	for _, picture := range []string{newBanner, newAvatar} {
+		if picture != "" && !isWebURL(picture) {
+			http.Error(w, "Banner and avatar must be http(s) URLs", http.StatusBadRequest)
+			return
+		}
 	}
 
 	updateFields := []string{}
@@ -629,7 +549,7 @@ func UpdateCoterie(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid value for IsChatAllowed, must be true or false", http.StatusBadRequest)
 			return
 		}
-		updateFields = append(updateFields, fmt.Sprintf("ischatalowed = $%d", index))
+		updateFields = append(updateFields, fmt.Sprintf("ischatallowed = $%d", index))
 		updateValues = append(updateValues, isChatAllowed)
 		index++
 	}
@@ -643,7 +563,7 @@ func UpdateCoterie(w http.ResponseWriter, r *http.Request) {
 			update coterie
 			set %s
 			where lower(name) = lower($%d) and owner = $%d
-			returning id, name, description, banner, avatar, ischatalowed, owner`,
+			returning id, name, description, banner, avatar, ischatallowed, owner`,
 		strings.Join(updateFields, ", "), index, index+1)
 
 	updateValues = append(updateValues, coterieName, ownerID)
@@ -677,15 +597,9 @@ func WarnMember(w http.ResponseWriter, r *http.Request) {
 	membername := r.URL.Query().Get("username")
 	reason := r.URL.Query().Get("reason")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	modID, err := middlewares.DecryptAES(encrypteduserId)
+	modID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -700,45 +614,17 @@ func WarnMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var coterie types.Coterie
-	var warningDetailsJson []byte
-	var owner uuid.UUID
-	var rolesText pgtype.Text
-	err = db.QueryRow(r.Context(), `
-			select id, members, warningdetails, roles, owner
-			from coterie where name = $1`, coterieName).Scan(&coterie.ID, pq.Array(&coterie.Members), &warningDetailsJson, &rolesText, &owner)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			http.Error(w, "Coterie not found", http.StatusNotFound)
-		} else {
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-		}
+	allowed, err := canModerateCoterie(r.Context(), db, coterieName, modID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "Coterie not found", http.StatusNotFound)
 		return
 	}
-
-	if len(warningDetailsJson) > 0 {
-		err = json.Unmarshal(warningDetailsJson, &coterie.WarningDetails)
-		if err != nil {
-			http.Error(w, "Failed to process warning details", http.StatusInternalServerError)
-			return
-		}
+	if err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
 	}
-
-	isAuthorized := false
-	roles := []string{owner.String()}
-	if rolesText.Status == pgtype.Present {
-		roles = append(roles, strings.Split(rolesText.String, ",")...)
-	}
-
-	for _, role := range roles {
-		if role == modID {
-			isAuthorized = true
-			break
-		}
-	}
-
-	if !isAuthorized {
-		http.Error(w, "Unauthorized. Only owners, admins, or moderators can warn members.", http.StatusUnauthorized)
+	if !allowed {
+		http.Error(w, "Only owners, admins, or moderators can do this", http.StatusForbidden)
 		return
 	}
 
@@ -747,10 +633,10 @@ func WarnMember(w http.ResponseWriter, r *http.Request) {
 			set warningdetails = jsonb_set(
 					coalesce(warningdetails, '{}'::jsonb),
 					array[$1::text],
-					jsonb_build_object('reason', $2::text, 'time', $3::timestamp)
+					jsonb_build_object('reason', $2::text, 'time', $3::text)
 			)
 			where name = $4`,
-		member.ID, reason, time.Now().Format(time.RFC3339), coterieName)
+		member.ID, reason, time.Now().UTC().Format(time.RFC3339), coterieName)
 	if err != nil {
 		http.Error(w, "Failed to warn member", http.StatusInternalServerError)
 		return
@@ -773,15 +659,9 @@ func PromoteMember(w http.ResponseWriter, r *http.Request) {
 	memberName := r.URL.Query().Get("username")
 	action := r.URL.Query().Get("action")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	promoterID, err := middlewares.DecryptAES(encrypteduserId)
+	promoterID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -798,11 +678,10 @@ func PromoteMember(w http.ResponseWriter, r *http.Request) {
 
 	var coterieID uuid.UUID
 	var ownerID uuid.UUID
-	var rolesJson pgtype.Text
 	err = db.QueryRow(r.Context(),
-		`select id, owner, roles from coterie where name = $1`,
+		`select id, owner from coterie where name = $1`,
 		coterieName,
-	).Scan(&coterieID, &ownerID, &rolesJson)
+	).Scan(&coterieID, &ownerID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "Coterie not found", http.StatusNotFound)
@@ -822,8 +701,8 @@ func PromoteMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	validRoles := map[string]bool{"Moderator": true, "Admin": true, "Owner": true}
-	if !validRoles[role] {
+	roleKey, ok := map[string]string{"Moderator": "moderators", "Admin": "admins", "Owner": "owners"}[role]
+	if !ok {
 		http.Error(w, "Invalid role", http.StatusBadRequest)
 		return
 	}
@@ -833,23 +712,14 @@ func PromoteMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updateQuery := `update coterie set roles = jsonb_set(
+	_, err = db.Exec(r.Context(), `
+		update coterie set roles = jsonb_set(
 			coalesce(roles, '{}'::jsonb),
-			$1,
-			case when $2 = 'promote'
-					then coalesce(roles->$3, '[]'::jsonb) || to_jsonb($4::text)
-					else coalesce(roles->$3, '[]'::jsonb) - to_jsonb($4::text)
-			end
-	) where id = $5`
-
-	path := fmt.Sprintf(`{%s}`, strings.ToLower(role))
-	_, err = db.Exec(r.Context(), updateQuery,
-		path,
-		action,
-		role,
-		memberID,
-		coterieID,
-	)
+			array[$1::text],
+			(coalesce(roles->$1::text, '[]'::jsonb) - $3::text) ||
+				case when $2::text = 'promote' then jsonb_build_array($3::text) else '[]'::jsonb end
+		) where id = $4`,
+		roleKey, action, memberID.String(), coterieID)
 	if err != nil {
 		http.Error(w, "Failed to update roles", http.StatusInternalServerError)
 		return
@@ -866,36 +736,29 @@ func RemovePostFromCoterie(w http.ResponseWriter, r *http.Request) {
 
 	coterieName := r.URL.Query().Get("coterie")
 	postID := r.URL.Query().Get("postID")
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	modID, err := authenticatedUserID(r)
+	if err != nil {
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
-	modID, err := middlewares.DecryptAES(encrypteduserId)
-	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+	allowed, err := canModerateCoterie(r.Context(), db, coterieName, modID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "Coterie not found", http.StatusNotFound)
 		return
 	}
-
-	var coterieID uuid.UUID
-	var ownerID uuid.UUID
-	err = db.QueryRow(r.Context(),
-		`select id, owner from coterie where name = $1`,
-		coterieName,
-	).Scan(&coterieID, &ownerID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			http.Error(w, "Coterie not found", http.StatusNotFound)
-		} else {
-			http.Error(w, "Database error", http.StatusInternalServerError)
-		}
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	if !allowed {
+		http.Error(w, "Only owners, admins, or moderators can do this", http.StatusForbidden)
 		return
 	}
 
 	var postCoterie string
 	err = db.QueryRow(r.Context(),
-		`select coterie from post where id = $1`,
+		`select coalesce(coterie, '') from post where id = $1`,
 		postID,
 	).Scan(&postCoterie)
 	if err != nil {
@@ -905,41 +768,6 @@ func RemovePostFromCoterie(w http.ResponseWriter, r *http.Request) {
 
 	if postCoterie != coterieName {
 		http.Error(w, "Post doesn't belong to coterie", http.StatusBadRequest)
-		return
-	}
-
-	modUUID, err := uuid.Parse(modID)
-	if err != nil {
-		http.Error(w, "Invalid moderator ID", http.StatusBadRequest)
-		return
-	}
-	isAuthorized := modUUID == ownerID
-	if !isAuthorized {
-		var rolesJson pgtype.Text
-		err := db.QueryRow(r.Context(),
-			`select roles from coterie where id = $1`,
-			coterieID,
-		).Scan(&rolesJson)
-		if err != nil {
-			http.Error(w, "Error checking roles", http.StatusInternalServerError)
-			return
-		}
-
-		var roles map[string][]uuid.UUID
-		if rolesJson.Status == pgtype.Present {
-			json.Unmarshal([]byte(rolesJson.String), &roles)
-			modUUID, err := uuid.Parse(modID)
-			if err != nil {
-				http.Error(w, "Invalid moderator ID", http.StatusBadRequest)
-				return
-			}
-			isAuthorized = containsUUID(roles["moderators"], modUUID) ||
-				containsUUID(roles["admins"], modUUID)
-		}
-	}
-
-	if !isAuthorized {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -963,31 +791,23 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
 	coterieName := r.URL.Query().Get("CoterieName")
 	username := r.URL.Query().Get("username")
 
-	// Get moderator ID from context
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	modID, err := authenticatedUserID(r)
+	if err != nil {
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
-	modID, err := middlewares.DecryptAES(encrypteduserId)
-	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+	allowed, err := canModerateCoterie(r.Context(), db, coterieName, modID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "Coterie not found", http.StatusNotFound)
 		return
 	}
-
-	// Verify moderator exists (redundant check from original code)
-	var modIDDB uuid.UUID
-	err = db.QueryRow(r.Context(),
-		`select id from users where id = $1`,
-		modID,
-	).Scan(&modIDDB)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			http.Error(w, "Moderator not found", http.StatusNotFound)
-		} else {
-			http.Error(w, "Database error", http.StatusInternalServerError)
-		}
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	if !allowed {
+		http.Error(w, "Only owners, admins, or moderators can do this", http.StatusForbidden)
 		return
 	}
 
@@ -1006,6 +826,22 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Moderators cannot ban the owner or fellow staff
+	targetIsStaff, err := canModerateCoterie(r.Context(), db, coterieName, userID.String())
+	if err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	var isOwner bool
+	if err = db.QueryRow(r.Context(), `select owner = $2::uuid from coterie where name = $1`, coterieName, modID).Scan(&isOwner); err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	if userID.String() == modID || (targetIsStaff && !isOwner) {
+		http.Error(w, "You cannot ban this user", http.StatusForbidden)
+		return
+	}
+
 	// Check membership
 	var isMember bool
 	err = db.QueryRow(r.Context(),
@@ -1013,7 +849,7 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
 					select 1 from coterie
 					where name = $1 and $2 = any(members)
 			)`,
-		coterieName, userID,
+		coterieName, userID.String(),
 	).Scan(&isMember)
 	if err != nil || !isMember {
 		http.Error(w, "User is not a coterie member", http.StatusBadRequest)
@@ -1034,15 +870,10 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
         set bannedmembers = array_append(bannedmembers, $1),
             members = array_remove(members, $1)
         where name = $2`,
-		userID, coterieName,
+		userID.String(), coterieName,
 	)
 	if err != nil {
 		http.Error(w, "Failed to update coterie", http.StatusInternalServerError)
-		return
-	}
-
-	if err != nil {
-		http.Error(w, "Failed to ban user", http.StatusInternalServerError)
 		return
 	}
 
@@ -1056,10 +887,9 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"message": fmt.Sprintf(
-			"User '%s' banned from '%s' by moderator '%s'",
+			"User '%s' banned from '%s'",
 			username,
 			coterieName,
-			modID,
 		),
 	})
 }
@@ -1067,26 +897,12 @@ func BanUser(w http.ResponseWriter, r *http.Request) {
 func GetCoteriesByUserID(w http.ResponseWriter, r *http.Request) {
 	db := r.Context().Value(database.DBContextKey).(*pgxpool.Pool)
 	username := chi.URLParam(r, "userParam")
-	userIDHeader := r.Header.Get("X-userID")
 
 	var userID uuid.UUID
-	var err error
-
-	if userIDHeader != "" {
-		userID, err = uuid.Parse(userIDHeader)
-		if err != nil {
-			http.Error(w, "Invalid user ID", http.StatusBadRequest)
-			return
-		}
-	} else {
-		err = db.QueryRow(r.Context(),
-			`select id from users where username = $1`,
-			username,
-		).Scan(&userID)
-		if err != nil {
-			http.Error(w, "User not found", http.StatusNotFound)
-			return
-		}
+	err := db.QueryRow(r.Context(), `select id from users where username = $1`, username).Scan(&userID)
+	if err != nil {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
 	}
 
 	rows, err := db.Query(r.Context(),
@@ -1094,7 +910,7 @@ func GetCoteriesByUserID(w http.ResponseWriter, r *http.Request) {
 							ischatallowed, isorganisation, roles, members, owner
 			 from coterie
 			 where $1 = any(members)`,
-		userID,
+		userID.String(),
 	)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
@@ -1106,7 +922,7 @@ func GetCoteriesByUserID(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var coterie types.Coterie
 		var rolesJson []byte
-		var members []uuid.UUID
+		var members []string
 
 		err := rows.Scan(
 			&coterie.ID,
@@ -1117,7 +933,7 @@ func GetCoteriesByUserID(w http.ResponseWriter, r *http.Request) {
 			&coterie.IsChatAllowed,
 			&coterie.IsOrganisation,
 			&rolesJson,
-			pq.Array(&members),
+			&members,
 			&coterie.Owner,
 		)
 		if err != nil {
@@ -1181,14 +997,14 @@ func contains(list []string, userID string) bool {
 
 func CoterieRoutes(r chi.Router) {
 	r.Get("/coterie/@all", GetAllCoterie)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/membership", CoterieMembership)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/set-warning-limit", SetWarningLimit)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/membership", CoterieMembership)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/set-warning-limit", SetWarningLimit)
 	r.Get("/coterie/{name}", GetCoterieByName)
 	r.Get("/user/{userParam}/coteries", GetCoteriesByUserID)
-	r.With(RateLimit(5, 5*time.Minute)).Delete("/coterie/remove-post", RemovePostFromCoterie)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/update", UpdateCoterie)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/promote", PromoteMember)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/ban", BanUser)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/coterie/warn", WarnMember)
-	r.With(RateLimit(1, 20*time.Minute)).Post("/coterie/new", AddNewCoterie)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Delete("/coterie/remove-post", RemovePostFromCoterie)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/update", UpdateCoterie)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/promote", PromoteMember)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/ban", BanUser)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/coterie/warn", WarnMember)
+	r.With(RateLimit(1, 20*time.Minute), requireActiveUser).Post("/coterie/new", AddNewCoterie)
 }

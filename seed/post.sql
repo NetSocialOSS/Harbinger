@@ -6,7 +6,7 @@ CREATE TABLE post (
     isindexed boolean NOT NULL DEFAULT TRUE,
     createdat timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     coterie text REFERENCES coterie(name),
-    scheduledfor timestamp DEFAULT NULL CHECK (scheduledfor > CURRENT_TIMESTAMP),
+    scheduledfor timestamp DEFAULT NULL,
     image text[] DEFAULT '{}'::text[],
     poll jsonb DEFAULT NULL,
     hearts text[] DEFAULT '{}'::text[],

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"netsocial/database"
@@ -14,23 +15,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgtype"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var err error
-
 func deleteAccount(w http.ResponseWriter, r *http.Request) {
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-	userId, err := middlewares.DecryptAES(encrypteduserId)
+	userId, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -43,43 +36,44 @@ func deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = SendGoodbyeEmail(user.Email)
+	tx, err := dbPool.Begin(r.Context())
 	if err != nil {
-		http.Error(w, "Failed to send goodbye email", http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	// Children first: these tables have foreign keys to users and coterie.
+	for _, query := range []string{
+		`delete from sessions where userid = $1::uuid`,
+		`delete from messages where userid = $1::uuid`,
+		`delete from post where author = $1::uuid`,
+		`update post set coterie = null where coterie in (select name from coterie where owner = $1::uuid)`,
+		`delete from coterie where owner = $1::uuid`,
+		`delete from users where id = $1::uuid`,
+	} {
+		if _, err = tx.Exec(r.Context(), query, userId); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.TableName == "blogpost" {
+				http.Error(w, `{"error": "This account has published blog posts. Reassign them before deleting it."}`, http.StatusConflict)
+				return
+			}
+			serverError(w, r.Method+" "+r.URL.Path, err)
+			return
+		}
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
-	tx, err := dbPool.Begin(r.Context())
-	if err != nil {
-		http.Error(w, "Failed to start transaction", http.StatusInternalServerError)
-		return
-	}
-	defer func() {
-		if err != nil {
-			tx.Rollback(r.Context())
-		} else {
-			err = tx.Commit(r.Context())
+	go func() {
+		if err := SendGoodbyeEmail(user.Email); err != nil {
+			log.Printf("[Harbinger] Failed to send goodbye email: %v", err)
 		}
 	}()
 
-	_, err = tx.Exec(r.Context(), `delete from users where id = $1`, userId)
-	if err != nil {
-		http.Error(w, "Failed to delete user", http.StatusInternalServerError)
-		return
-	}
-
-	_, err = tx.Exec(r.Context(), `delete from post where author = $1`, userId)
-	if err != nil {
-		http.Error(w, "Failed to delete posts", http.StatusInternalServerError)
-		return
-	}
-
-	_, err = tx.Exec(r.Context(), `delete from coterie where owner = $1`, userId)
-	if err != nil {
-		http.Error(w, "Failed to delete coteries", http.StatusInternalServerError)
-		return
-	}
-
+	clearAuthCookies(w)
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"message": "User, their posts, and coteries deleted successfully"})
 }
@@ -109,7 +103,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 	err := dbPool.QueryRow(r.Context(), `
         select id, username, displayname, bio, isverified, isorganisation, isdeveloper, isowner,
-               isbanned, ispartner, ismoderator, profilepicture, profilebanner, followers,
+               isbanned, ispartner, ismoderator, coalesce(profilepicture, ''), profilebanner, followers,
                following, createdat, links, isprivate, isprivatehearts
         from "users"
         where username = $1
@@ -120,7 +114,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 		&user.Links, &user.IsPrivate, &user.IsPrivateHearts,
 	)
 	if err != nil {
-		if err == pgx.ErrNoRows || err.Error() == "no rows in result set" {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
 		}
@@ -132,7 +126,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		http.Error(w, "Error fetching user data: "+err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -179,7 +173,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 		query := `select username from users where id = $1`
 		err := dbPool.QueryRow(r.Context(), query, id).Scan(&resolvedUsername)
 		if err != nil {
-			if err.Error() == "no rows in result set" {
+			if errors.Is(err, pgx.ErrNoRows) {
 				return "Unknown User", nil
 			}
 			return "", err
@@ -226,21 +220,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 			hearts = append(hearts, username)
 		}
 
-		if post.Poll != nil {
-			totalVotes := 0
-			for i := range post.Poll {
-				for j := range post.Poll[i].Options {
-					optionVoteCount := len(post.Poll[i].Options[j].Votes)
-					totalVotes += optionVoteCount
-
-					post.Poll[i].Options[j].Votes = nil
-					post.Poll[i].Options[j].VoteCount = optionVoteCount
-				}
-			}
-			if len(post.Poll) > 0 {
-				post.Poll[0].TotalVotes = totalVotes
-			}
-		}
+		hideVotes(post.Poll)
 
 		return map[string]interface{}{
 			"_id":     post.ID,
@@ -310,9 +290,10 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 	var posts []map[string]interface{}
 	rows, err := dbPool.Query(r.Context(), `
-		select id, title, content, author, coterie, scheduledfor, image, poll, createdat, hearts, comments, isIndexed
+		select id, title, content, author, coalesce(coterie, ''), scheduledfor, image, poll, createdat, hearts, comments, isIndexed
 		from post
 		where isIndexed = true
+		and (scheduledfor is null or scheduledfor <= (now() at time zone 'utc'))
 		and author = $1
 		order by createdat desc
 	`, user.ID)
@@ -324,43 +305,27 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 	for rows.Next() {
 		var post types.Post
-		var commentsJSON pgtype.Text
-		var pollJSON pgtype.Text
-		var scheduledFor pgtype.Timestamptz
+		var commentsJSON, pollJSON []byte
 
 		err := rows.Scan(
-			&post.ID, &post.Title, &post.Content, &post.Author, &post.Coterie, &scheduledFor,
+			&post.ID, &post.Title, &post.Content, &post.Author, &post.Coterie, &post.ScheduledFor,
 			&post.Image, &pollJSON, &post.CreatedAt, &post.Hearts,
 			&commentsJSON, &post.Indexing,
 		)
 		if err != nil {
-			http.Error(w, "Error decoding post data: "+err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 
-		if scheduledFor.Status == pgtype.Present {
-			post.ScheduledFor.Set(scheduledFor.Time)
-		} else {
-			post.ScheduledFor.Status = pgtype.Null
+		if post.Poll, err = decodePoll(pollJSON); err != nil {
+			serverError(w, r.Method+" "+r.URL.Path, err)
+			return
 		}
 
-		if pollJSON.Status == pgtype.Present {
-			var decodedPoll []types.Poll
-			if err := json.Unmarshal([]byte(pollJSON.String), &decodedPoll); err != nil {
-				var singlePoll types.Poll
-				if err := json.Unmarshal([]byte(pollJSON.String), &singlePoll); err != nil {
-					http.Error(w, fmt.Sprintf("Failed to decode poll: %v", err), http.StatusInternalServerError)
-					return
-				}
-				decodedPoll = append(decodedPoll, singlePoll)
-			}
-			post.Poll = decodedPoll
-		}
-
-		if commentsJSON.Status == pgtype.Present {
+		if len(commentsJSON) > 0 {
 			var commentList []types.Comment
-			if err := json.Unmarshal([]byte(commentsJSON.String), &commentList); err != nil {
-				http.Error(w, fmt.Sprintf("Failed to decode comments: %v", err), http.StatusInternalServerError)
+			if err := json.Unmarshal(commentsJSON, &commentList); err != nil {
+				serverError(w, r.Method+" "+r.URL.Path, err)
 				return
 			}
 			post.Comments = commentList
@@ -383,7 +348,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 		postData, err := processPost(post, author)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, r.Method+" "+r.URL.Path, err)
 			return
 		}
 		posts = append(posts, postData)
@@ -402,7 +367,8 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 				select p.id, p.title, p.content, p.author, image, poll, createdat, hearts
 				from post p
 				join unnest(p.hearts) h on h = $1
-				where p.isIndexed = true
+				where p.isIndexed = true and (scheduledfor is null or scheduledfor <= (now() at time zone 'utc'))
+				and not exists (select 1 from users a where a.id = p.author and a.isprivate)
 				order by p.createdat desc
 			`, user.ID)
 		if err != nil {
@@ -413,14 +379,14 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 		for rows.Next() {
 			var post types.Post
-			var pollJSON json.RawMessage
+			var pollJSON []byte
 			err := rows.Scan(&post.ID, &post.Title, &post.Content, &post.Author, &post.Image, &pollJSON, &post.CreatedAt, &post.Hearts)
 			if err != nil {
 				http.Error(w, "Error decoding post data", http.StatusInternalServerError)
 				return
 			}
-			if err := json.Unmarshal(pollJSON, &post.Poll); err != nil {
-				http.Error(w, "Error decoding poll data", http.StatusInternalServerError)
+			if post.Poll, err = decodePoll(pollJSON); err != nil {
+				serverError(w, r.Method+" "+r.URL.Path, err)
 				return
 			}
 
@@ -439,7 +405,7 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 
 			postData, err := processPost(post, author)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				serverError(w, r.Method+" "+r.URL.Path, err)
 				return
 			}
 			heartedPosts = append(heartedPosts, postData)
@@ -458,14 +424,9 @@ func GetUserByName(w http.ResponseWriter, r *http.Request) {
 func UpdateProfileSettings(w http.ResponseWriter, r *http.Request) {
 	dbPool := r.Context().Value(database.DBContextKey).(*pgxpool.Pool)
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-	userID, err := middlewares.DecryptAES(encrypteduserId)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -503,6 +464,19 @@ func UpdateProfileSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	for _, picture := range []*string{profilePicture, profileBanner} {
+		if picture != nil && !isWebURL(*picture) {
+			http.Error(w, `{"error": "Pictures must be http(s) URLs"}`, http.StatusBadRequest)
+			return
+		}
+	}
+	for _, link := range links {
+		if !isWebURL(link) {
+			http.Error(w, `{"error": "Links must be http(s) URLs"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
 	query := `
 		update users
 		set
@@ -514,7 +488,7 @@ func UpdateProfileSettings(w http.ResponseWriter, r *http.Request) {
 		where id = $6`
 	_, err = dbPool.Exec(r.Context(), query, displayName, bio, profilePicture, profileBanner, links, userID)
 	if err != nil {
-		http.Error(w, "Failed to update user profile: "+err.Error(), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -529,24 +503,19 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 	username := r.URL.Query().Get("username")
 	action := r.URL.Query().Get("action")
 
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
-		return
-	}
-	followerID, err := middlewares.DecryptAES(encrypteduserId)
+	followerID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
 	var userToBeUpdated struct {
-		ID        string         `json:"id"`
-		Followers pq.StringArray `json:"followers"`
+		ID        string   `json:"id"`
+		Followers []string `json:"followers"`
 	}
 	err = dbPool.QueryRow(r.Context(), "select id, followers from users where username = $1", username).Scan(&userToBeUpdated.ID, &userToBeUpdated.Followers)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
 		}
@@ -555,12 +524,12 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var followerUser struct {
-		ID        string         `json:"id"`
-		Following pq.StringArray `json:"following"`
+		ID        string   `json:"id"`
+		Following []string `json:"following"`
 	}
 	err = dbPool.QueryRow(r.Context(), "select id, following from users where id = $1", followerID).Scan(&followerUser.ID, &followerUser.Following)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "Follower not found", http.StatusNotFound)
 			return
 		}
@@ -585,10 +554,10 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if userToBeUpdated.Followers == nil {
-		userToBeUpdated.Followers = pq.StringArray{}
+		userToBeUpdated.Followers = []string{}
 	}
 	if followerUser.Following == nil {
-		followerUser.Following = pq.StringArray{}
+		followerUser.Following = []string{}
 	}
 
 	isAlreadyFollowing := false
@@ -609,8 +578,8 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var updateFollowers pq.StringArray
-	var updateFollowing pq.StringArray
+	var updateFollowers []string
+	var updateFollowing []string
 
 	if action == "follow" {
 		updateFollowers = append(userToBeUpdated.Followers, followerID)
@@ -623,15 +592,15 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = dbPool.Exec(r.Context(), "update users set followers = $1 where id = $2", pq.Array(updateFollowers), userToBeUpdated.ID)
+	_, err = dbPool.Exec(r.Context(), "update users set followers = $1 where id = $2", updateFollowers, userToBeUpdated.ID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Error updating followers list for user %s: %v", username, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
-	_, err = dbPool.Exec(r.Context(), "update users set following = $1 where id = $2", pq.Array(updateFollowing), followerUser.ID)
+	_, err = dbPool.Exec(r.Context(), "update users set following = $1 where id = $2", updateFollowing, followerUser.ID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Error updating following list for user %s: %v", username, err), http.StatusInternalServerError)
+		serverError(w, r.Method+" "+r.URL.Path, err)
 		return
 	}
 
@@ -661,7 +630,7 @@ func FollowOrUnfollowUser(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"message": successMessage})
 }
 
-func removeFromArray(arr pq.StringArray, value string) pq.StringArray {
+func removeFromArray(arr []string, value string) []string {
 	for i, v := range arr {
 		if v == value {
 			return append(arr[:i], arr[i+1:]...)
@@ -673,11 +642,9 @@ func removeFromArray(arr pq.StringArray, value string) pq.StringArray {
 func TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 	dbPool := r.Context().Value(database.DBContextKey).(*pgxpool.Pool)
 
-	encryptedUserID := r.Header.Get("X-userID")
-
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt user ID", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -691,9 +658,9 @@ func TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "togglePrivateHearts":
-		err := dbPool.QueryRow(r.Context(), `select "isPrivateHearts" from users where id = $1`, userID).Scan(&currentPrivacy)
+		err := dbPool.QueryRow(r.Context(), `select isprivatehearts from users where id = $1`, userID).Scan(&currentPrivacy)
 		if err != nil {
-			if err == pgx.ErrNoRows {
+			if errors.Is(err, pgx.ErrNoRows) {
 				http.Error(w, "User not found", http.StatusNotFound)
 				return
 			}
@@ -703,7 +670,7 @@ func TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 
 		newPrivacySetting := !currentPrivacy
 
-		_, err = dbPool.Exec(r.Context(), `update users set "isPrivateHearts" = $1 where id = $2`, newPrivacySetting, userID)
+		_, err = dbPool.Exec(r.Context(), `update users set isprivatehearts = $1 where id = $2`, newPrivacySetting, userID)
 		if err != nil {
 			http.Error(w, "Failed to update privacy setting", http.StatusInternalServerError)
 			return
@@ -719,7 +686,7 @@ func TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 	case "togglePrivateAccount":
 		err := dbPool.QueryRow(r.Context(), `select isprivate from users where id = $1`, userID).Scan(&currentPrivacy)
 		if err != nil {
-			if err == pgx.ErrNoRows {
+			if errors.Is(err, pgx.ErrNoRows) {
 				http.Error(w, "User not found", http.StatusNotFound)
 				return
 			}
@@ -748,10 +715,10 @@ func TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func User(r *chi.Mux) {
-	r.Post("/user/account/delete", deleteAccount)
+func User(r chi.Router) {
+	r.With(requireAuth).Post("/user/account/delete", deleteAccount)
 	r.Get("/user/{username}", GetUserByName)
-	r.Post("/profile/settings", UpdateProfileSettings)
-	r.Post("/user/FollowOrUnfollowUser", FollowOrUnfollowUser)
-	r.Post("/user/settings/privacy", TogglePrivacy)
+	r.With(requireActiveUser).Post("/profile/settings", UpdateProfileSettings)
+	r.With(requireActiveUser).Post("/user/FollowOrUnfollowUser", FollowOrUnfollowUser)
+	r.With(requireActiveUser).Post("/user/settings/privacy", TogglePrivacy)
 }

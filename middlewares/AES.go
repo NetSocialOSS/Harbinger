@@ -7,34 +7,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io/ioutil"
-	"log"
 	"strings"
 
-	"netsocial/types"
-
-	"github.com/goccy/go-yaml"
+	"netsocial/config"
 )
-
-const nonceSize = 12 // AES-GCM recommends 12-byte nonce
-
-// Configuration struct for storing AES key
-var configuration types.Config
-
-func init() {
-	configFile, err := ioutil.ReadFile("config.yaml")
-	if err != nil {
-		log.Fatalf("[Harbinger] Failed to read config file: %v", err)
-	}
-	err = yaml.UnmarshalWithOptions(configFile, &configuration, yaml.DisallowUnknownField())
-	if err != nil {
-		log.Fatalf("[Harbinger] Failed to parse config file: %v", err)
-	}
-}
 
 // EncryptAES encrypts a string using AES-GCM
 func EncryptAES(plaintext string) (string, error) {
-	aesKey := []byte(configuration.AESKey)
+	aesKey := []byte(config.Get().AESKey)
 
 	block, err := aes.NewCipher(aesKey)
 	if err != nil {
@@ -76,12 +56,16 @@ func DecryptAES(encryptedText string) (string, error) {
 		return "", fmt.Errorf("failed to decode nonce: %w", err)
 	}
 
+	if len(nonce) != 12 {
+		return "", errors.New("invalid nonce length") // gcm.Open panics on a wrong length
+	}
+
 	ciphertext, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
 		return "", fmt.Errorf("failed to decode ciphertext: %w", err)
 	}
 
-	aesKey := []byte(configuration.AESKey)
+	aesKey := []byte(config.Get().AESKey)
 
 	block, err := aes.NewCipher(aesKey)
 	if err != nil {

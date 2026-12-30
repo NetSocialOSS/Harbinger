@@ -2,21 +2,38 @@ package routes
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"net/url"
+	"netsocial/config"
 	"netsocial/database"
-	"netsocial/middlewares"
-	"netsocial/types"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gtuk/discordwebhook"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var config types.Config
-var webhookURL string
+// sendReport posts to the moderators' webhook with all mentions disabled, since
+// the text comes from users.
+func sendReport(w http.ResponseWriter, message discordwebhook.Message) bool {
+	webhookURL := config.Get().ReportWebhook
+	if webhookURL == "" {
+		http.Error(w, `{"error": "Reporting is not configured"}`, http.StatusServiceUnavailable)
+		return false
+	}
+	message.AllowedMentions = &discordwebhook.AllowedMentions{Parse: &[]string{}}
+	if err := discordwebhook.SendMessage(webhookURL, message); err != nil {
+		// The error text can contain the webhook URL, which is a secret.
+		log.Println("[Harbinger] sending a report to Discord failed")
+		http.Error(w, `{"error": "Failed to send report"}`, http.StatusBadGateway)
+		return false
+	}
+	return true
+}
 
 // getReporterUsername fetches the reporter's username from the database
 func getReporterUsername(ctx context.Context, db *pgxpool.Pool, reporterID string) (string, error) {
@@ -24,7 +41,7 @@ func getReporterUsername(ctx context.Context, db *pgxpool.Pool, reporterID strin
 	var username string
 	err := db.QueryRow(ctx, query, reporterID).Scan(&username)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
 		}
 		return "", fmt.Errorf("error fetching reporter username: %v", err)
@@ -36,15 +53,13 @@ func getReporterUsername(ctx context.Context, db *pgxpool.Pool, reporterID strin
 func ReportUser(w http.ResponseWriter, r *http.Request) {
 	reportedUsername := r.URL.Query().Get("reportedUsername")
 	reason := r.URL.Query().Get("reason")
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	if reason == "" || len(reason) > 1000 {
+		http.Error(w, `{"error": "A reason of up to 1000 characters is required"}`, http.StatusBadRequest)
 		return
 	}
-
-	reporterID, err := middlewares.DecryptAES(encrypteduserId)
+	reporterID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -61,7 +76,7 @@ func ReportUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := "User Report"
-	description := fmt.Sprintf("[Reported User: %s](https://netsocial.app/user/%s)", reportedUsername, reportedUsername)
+	description := fmt.Sprintf("[Reported User](https://netsocial.app/user/%s)", url.PathEscape(reportedUsername))
 	reporterUsernameField := "Reporter"
 	reasonField := "Reason"
 
@@ -86,9 +101,7 @@ func ReportUser(w http.ResponseWriter, r *http.Request) {
 		Embeds:  &[]discordwebhook.Embed{embed},
 	}
 
-	err = discordwebhook.SendMessage(webhookURL, message)
-	if err != nil {
-		http.Error(w, "Failed to report user", http.StatusInternalServerError)
+	if !sendReport(w, message) {
 		return
 	}
 
@@ -99,15 +112,13 @@ func ReportUser(w http.ResponseWriter, r *http.Request) {
 func ReportPost(w http.ResponseWriter, r *http.Request) {
 	reportedPostID := r.URL.Query().Get("reportedPostID")
 	reason := r.URL.Query().Get("reason")
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	if reason == "" || len(reason) > 1000 {
+		http.Error(w, `{"error": "A reason of up to 1000 characters is required"}`, http.StatusBadRequest)
 		return
 	}
-
-	reporterID, err := middlewares.DecryptAES(encrypteduserId)
+	reporterID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -127,7 +138,7 @@ func ReportPost(w http.ResponseWriter, r *http.Request) {
 	var postID string
 	err = db.QueryRow(r.Context(), query, reportedPostID).Scan(&postID)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, `{"error": "Invalid reported post ID"}`, http.StatusBadRequest)
 			return
 		}
@@ -161,9 +172,7 @@ func ReportPost(w http.ResponseWriter, r *http.Request) {
 		Embeds:  &[]discordwebhook.Embed{embed},
 	}
 
-	err = discordwebhook.SendMessage(webhookURL, message)
-	if err != nil {
-		http.Error(w, "Failed to report post", http.StatusInternalServerError)
+	if !sendReport(w, message) {
 		return
 	}
 
@@ -174,16 +183,14 @@ func ReportPost(w http.ResponseWriter, r *http.Request) {
 func ReportCoterie(w http.ResponseWriter, r *http.Request) {
 	coterieName := r.URL.Query().Get("coterie")
 	reason := r.URL.Query().Get("reason")
-
-	encrypteduserId := r.Header.Get("X-userID")
-	if encrypteduserId == "" {
-		http.Error(w, "userId query parameter is required", http.StatusBadRequest)
+	if reason == "" || len(reason) > 1000 {
+		http.Error(w, `{"error": "A reason of up to 1000 characters is required"}`, http.StatusBadRequest)
 		return
 	}
 
-	reporterID, err := middlewares.DecryptAES(encrypteduserId)
+	reporterID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt userid", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -203,7 +210,7 @@ func ReportCoterie(w http.ResponseWriter, r *http.Request) {
 	var name string
 	err = db.QueryRow(r.Context(), query, coterieName).Scan(&name)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, `{"error": "Invalid reported coterie name"}`, http.StatusBadRequest)
 			return
 		}
@@ -212,7 +219,7 @@ func ReportCoterie(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := "🚨 Coterie Report 🚨"
-	description := fmt.Sprintf("[Reported Coterie](https://netsocial.app/coterie/%s)", coterieName)
+	description := fmt.Sprintf("[Reported Coterie](https://netsocial.app/coterie/%s)", url.PathEscape(coterieName))
 	reporterUsernameField := "Reporter"
 	reasonField := "Reason"
 
@@ -237,9 +244,7 @@ func ReportCoterie(w http.ResponseWriter, r *http.Request) {
 		Embeds:  &[]discordwebhook.Embed{embed},
 	}
 
-	err = discordwebhook.SendMessage(webhookURL, message)
-	if err != nil {
-		http.Error(w, "Failed to report coterie", http.StatusInternalServerError)
+	if !sendReport(w, message) {
 		return
 	}
 
@@ -247,7 +252,7 @@ func ReportCoterie(w http.ResponseWriter, r *http.Request) {
 }
 
 func Report(r chi.Router) {
-	r.With(RateLimit(5, 5*time.Minute)).Post("/report/user", ReportUser)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/report/post", ReportPost)
-	r.With(RateLimit(5, 5*time.Minute)).Post("/report/coterie", ReportCoterie)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/report/user", ReportUser)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/report/post", ReportPost)
+	r.With(RateLimit(5, 5*time.Minute), requireActiveUser).Post("/report/coterie", ReportCoterie)
 }

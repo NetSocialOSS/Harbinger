@@ -4,29 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"netsocial/database"
-	"netsocial/middlewares"
 	"netsocial/types"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v4/pgxpool"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func generateUniqueID(db *pgxpool.Pool) (string, error) {
 	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	seededRand := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	for {
 		b := make([]byte, 8)
 		for i := range b {
-			b[i] = charset[seededRand.Intn(len(charset))]
+			b[i] = charset[rand.IntN(len(charset))]
 		}
 		id := string(b)
 
@@ -52,7 +49,6 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 
 	title := r.URL.Query().Get("title")
 	content := r.URL.Query().Get("content")
-	encryptedUserID := r.Header.Get("X-userID")
 	image := r.Header.Get("X-image")
 	coterieName := r.Header.Get("X-coterie")
 	scheduledForStr := r.Header.Get("X-scheduledFor")
@@ -72,9 +68,9 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userID, err := middlewares.DecryptAES(encryptedUserID)
+	userID, err := authenticatedUserID(r)
 	if err != nil {
-		http.Error(w, "Failed to decrypt user ID", http.StatusBadRequest)
+		http.Error(w, `{"error": "Authentication required"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -116,7 +112,7 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 
 	if coterieName != "" {
 		var members []string
-		err = db.QueryRow(context.Background(), "select members from coterie where name = $1", coterieName).Scan(pq.Array(&members))
+		err = db.QueryRow(context.Background(), "select members from coterie where name = $1", coterieName).Scan(&members)
 		if err != nil {
 			http.Error(w, "Failed to fetch coterie information", http.StatusInternalServerError)
 			return
@@ -149,6 +145,7 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid format for scheduled time", http.StatusBadRequest)
 			return
 		}
+		parsedTime = parsedTime.UTC()
 		scheduledFor = &parsedTime
 	}
 
@@ -189,11 +186,17 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 	var images []string
 	if image != "" {
 		images = strings.Split(image, ",")
+		for _, img := range images {
+			if !isWebURL(img) {
+				http.Error(w, "Images must be http(s) URLs", http.StatusBadRequest)
+				return
+			}
+		}
 	}
 
 	query := `
 	insert into post (id, title, content, author, isindexed, coterie, scheduledfor, image, poll, hearts)
-	values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	values ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8, $9, $10)
 	returning createdat
 `
 	var createdAt time.Time
@@ -205,9 +208,9 @@ func AddPost(w http.ResponseWriter, r *http.Request) {
 		indexing,
 		coterieName,
 		scheduledFor,
-		pq.Array(images),
+		images,
 		pollJSON,
-		pq.Array([]string{}),
+		[]string{},
 	).Scan(&createdAt)
 
 	if err != nil {
